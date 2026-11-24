@@ -222,7 +222,7 @@ class OIDCEndpoints:
             "csrf": secrets.token_urlsafe(32), "browser": None, "expires": time.time() + 600,
             "web_account": web_account,
         }, time.time() + 600)
-        path = self.settings.web_mcp_consent_path or "/platform/oauth"
+        path = self.settings.web_sso_consent_path or "/app/login/sso"
         return RedirectResponse(
             self.settings.web_origin + path + "?" + urlencode({"ticket": ticket}),
             status_code=302, headers=NO_STORE)
