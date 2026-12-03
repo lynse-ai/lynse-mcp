@@ -54,7 +54,7 @@ except BaseException:
     raise
 if hashlib.sha256(homepage.read_bytes()).hexdigest() != digest:
     raise SystemExit('Homepage changed concurrently; verify the other deployment')
-record = {'homepage_sha256': digest, 'nginx_backup': str(backup), 'resource': 'https://www.lynse.ai/mcp',
-          'account_backend': 'https://gapp.lynse.cn'}
+record = {'homepage_sha256': digest, 'nginx_backup': str(backup), 'resource': 'https://mcp.lynse.ai/mcp',
+          'account_backend': 'https://api-en.lynse.ai'}
 Path('/opt/lynse-mcp-ai-test/last-deployment.json').write_text(json.dumps(record, indent=2))
 print(json.dumps(record))

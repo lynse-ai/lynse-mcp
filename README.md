@@ -1,28 +1,28 @@
 # Lynse MCP
 
-灵光记的会议、音频、文件夹和待办工具，当前版本 `0.2.1`。保留远程账号授权与本地 stdio 两种方式；Lynse API 客户端复用 `lynse-cli`，不在此仓库复制。
+灵光记的会议、音频、文件夹和待办工具，当前版本 `0.2.3`。保留远程账号授权与本地 stdio 两种方式；Lynse API 客户端复用 `lynse-cli`，不在此仓库复制。
 
 ## 远程接入
 
-国内正式入口已部署为 `https://www.lynse.cn/mcp`，连接 `api.lynse.cn` 正式账号系统；`https://www.lynse.ai/mcp` 连接 `gapp.lynse.cn` 测试账号系统。远程模式使用 Streamable HTTP + OAuth，用户在官网登录并授权，客户端无需安装 Python 或 Node。
+国内正式入口为 `https://mcp.lynse.cn/mcp`，连接 `api.lynse.cn` 正式账号系统；海外入口为 `https://mcp.lynse.ai/mcp`，连接 `api-en.lynse.ai` 海外账号系统。旧地址 `www.lynse.cn/mcp`、`www.lynse.ai/mcp` 继续代理到同一服务，已建立会话不受影响，但新的 OAuth 授权必须使用新地址。远程模式使用 Streamable HTTP + OAuth，用户在官网登录并授权，客户端无需安装 Python 或 Node。
 
 用户在官网登录后可在「我的授权」控制台查看和管理已授权的 MCP 应用：有效授权可随时撤销（立即终止该连接的全部 Token），已吊销/已过期记录保留展示直至手动删除。浏览器走 `/platform/oauth/api/*` 桥接接口，契约见 [应用授权记录桥接 API](docs/authorization-records-api.md)；`LYNSE_MCP_TEST_UI=1` 时服务在 `/platform/oauth/test/authorizations` 提供等价的自测管理页。
 
 ### Codex
 
-Codex 继续使用已经验证通过的 `www.lynse.ai` 入口；国内 `www.lynse.cn` 入口供 WorkBuddy 正式账号接入。
+Codex 使用海外 `mcp.lynse.ai` 入口；国内 `mcp.lynse.cn` 入口供 WorkBuddy 正式账号接入。
 
 合并到 `~/.codex/config.toml`：
 
 ```toml
 [mcp_servers.lynse_test]
-url = "https://www.lynse.ai/mcp"
+url = "https://mcp.lynse.ai/mcp"
 ```
 
 也可通过 CLI 配置并登录：
 
 ```bash
-codex mcp add lynse_test --url https://www.lynse.ai/mcp
+codex mcp add lynse_test --url https://mcp.lynse.ai/mcp
 codex mcp login lynse_test --scopes lynse:read --oauth-client-registration dcr
 ```
 
@@ -37,13 +37,13 @@ codex mcp login lynse_test --scopes lynse:read --oauth-client-registration dcr
   "mcpServers": {
     "lynse": {
       "type": "streamableHttp",
-      "url": "https://www.lynse.cn/mcp"
+      "url": "https://mcp.lynse.cn/mcp"
     }
   }
 }
 ```
 
-由客户端完成 OAuth 登录。国内上传包使用 `python3 scripts/package_workbuddy.py --url https://www.lynse.cn/mcp --output dist/lynse-workbuddy-cn.zip` 生成，只包含元信息、远程 MCP 配置和图标，强制小于 20 MB。未指定 `--url` 的默认包仍接测试地址。见 [上传包说明](https://github.com/lynse-ai/lynse-mcp/blob/main/docs/WORKBUDDY_PACKAGE.md) 和 [WorkBuddy 官方文档](https://open.workbuddy.cn/docs/connector)。
+由客户端完成 OAuth 登录；上传包元信息按 WorkBuddy 规范声明服务端 OAuth（`auth_mode: "server-side"`、`server_auth.auth_type: "mcp_oauth"`）。国内上传包使用 `python3 scripts/package_workbuddy.py --url https://mcp.lynse.cn/mcp --output dist/lynse-workbuddy-cn.zip` 生成，只包含元信息、远程 MCP 配置和图标，强制小于 20 MB。未指定 `--url` 的默认包仍接测试地址。见 [上传包说明](https://github.com/lynse-ai/lynse-mcp/blob/main/docs/WORKBUDDY_PACKAGE.md) 和 [WorkBuddy 官方文档](https://open.workbuddy.cn/docs/connector)。
 
 ### Muse（muse.ai 网页应用）
 

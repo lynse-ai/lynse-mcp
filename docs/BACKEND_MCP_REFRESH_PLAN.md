@@ -91,7 +91,7 @@
 - 仅允许受信任 MCP 服务通过 TLS 调用，不向浏览器开放跨域访问。
 - 默认建议使用 `Authorization: Basic <服务身份与密钥>` 认证；已有 mTLS 等服务认证时可替换。固定服务身份必须在服务端配置，不能由请求正文自行声明。
 - 服务认证头仅发给已配置的账号服务专用接口；业务 API 仍只接收上游业务 Token。不得把服务密钥或外部 MCP Token 混入业务调用，也不得跟随重定向向其他地址转发凭据。
-- 正式环境仅允许正式 MCP 服务身份和 `https://www.lynse.cn/mcp`；测试环境对应独立身份和 `https://www.lynse.ai/mcp`。凭据、数据库命名空间及校验策略隔离。
+- 正式环境仅允许正式 MCP 服务身份和 `https://mcp.lynse.cn/mcp`；测试环境对应独立身份和 `https://mcp.lynse.ai/mcp`。凭据、数据库命名空间及校验策略隔离。
 - 成功沿用 `{ "code": 200, "data": ... }` 包装；错误必须同时具有正确 HTTP 状态和稳定的机器可读 `error`。
 - `expireIn`、`refreshExpireIn` 是秒数；所有 `*ExpiresAt` 是 UTC Unix 秒。ID、账号主体均为字符串。
 - 含凭据的响应设置 `Cache-Control: no-store`。网关/APM/应用日志须屏蔽认证头、`accountToken`、`token`、`refreshToken` 及响应正文中的凭据。
@@ -109,7 +109,7 @@
   "accountToken": "<当前有效的原账号登录 Token>",
   "mcpGrantId": "<MCP 预先生成的随机 grant ID>",
   "clientId": "<pending 中已校验的第三方客户端 ID>",
-  "mcpResource": "https://www.lynse.cn/mcp",
+  "mcpResource": "https://mcp.lynse.cn/mcp",
   "scope": "lynse:read"
 }
 ```
@@ -125,7 +125,7 @@
     "authorizationId": "<后端独立授权 ID>",
     "subject": "<后端验证得到的账号 ID>",
     "clientId": "<第三方客户端 ID>",
-    "mcpResource": "https://www.lynse.cn/mcp",
+    "mcpResource": "https://mcp.lynse.cn/mcp",
     "scope": "lynse:read",
     "token": "<新的上游短期业务 Token>",
     "expireIn": 900,

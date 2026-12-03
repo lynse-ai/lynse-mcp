@@ -488,7 +488,7 @@ class DefaultApiHostTests(unittest.TestCase):
     def test_defaults_to_deployed_gateway(self):
         with patch.dict(os.environ):
             os.environ.pop("LYNSE_API_HOST", None)
-            self.assertEqual(_default_api_host(), "https://gapp.lynse.cn")
+            self.assertEqual(_default_api_host(), "https://api-en.lynse.ai")
 
     def test_environment_overrides_default(self):
         with patch.dict(os.environ, {"LYNSE_API_HOST": "https://gapp-staging.lynse.cn"}):
@@ -503,7 +503,7 @@ class DefaultApiHostTests(unittest.TestCase):
                 form = response.read().decode("utf-8")
         finally:
             flow.stop()
-        self.assertIn("https://gapp.lynse.cn", form)
+        self.assertIn("https://api-en.lynse.ai", form)
         self.assertNotIn("https://api.lynse.cn", form)
 
     def test_stop_is_safe_without_start(self):

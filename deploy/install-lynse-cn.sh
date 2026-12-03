@@ -20,7 +20,7 @@ import base64
 import os
 from pathlib import Path
 p = Path('/etc/lynse-mcp-cn/environment')
-expected = {'LYNSE_MCP_PUBLIC_URL': 'https://www.lynse.cn/mcp',
+expected = {'LYNSE_MCP_PUBLIC_URL': 'https://mcp.lynse.cn/mcp',
             'LYNSE_WEB_ORIGIN': 'https://www.lynse.cn',
             'LYNSE_ACCOUNT_API_ORIGIN': 'https://api.lynse.cn',
             'LYNSE_MCP_DATABASE': '/data/oauth.sqlite3', 'LYNSE_MCP_TEST_UI': '0'}

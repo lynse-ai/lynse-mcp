@@ -1,6 +1,6 @@
 # 上传 WorkBuddy 前的 Codex 测试
 
-Codex 和 WorkBuddy 使用同一环境的远程入口：`https://www.lynse.ai/mcp` 连接 `gapp.lynse.cn` 测试账号系统，`https://www.lynse.cn/mcp` 连接 `api.lynse.cn` 正式账号系统。两个环境独立授权。远程 OAuth 不依赖本机 Lynse Key，也不会复用本机账号身份。
+Codex 和 WorkBuddy 使用同一环境的远程入口：`https://mcp.lynse.ai/mcp` 连接 `api-en.lynse.ai` 海外账号系统，`https://mcp.lynse.cn/mcp` 连接 `api.lynse.cn` 正式账号系统。两个环境独立授权。远程 OAuth 不依赖本机 Lynse Key，也不会复用本机账号身份。
 
 ## 本次实测
 
@@ -29,7 +29,7 @@ Codex 和 WorkBuddy 使用同一环境的远程入口：`https://www.lynse.ai/mc
 
 ```toml
 [mcp_servers.lynse_test]
-url = "https://www.lynse.ai/mcp"
+url = "https://mcp.lynse.ai/mcp"
 ```
 
 ```sh

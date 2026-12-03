@@ -31,7 +31,7 @@
 ## 授权方式
 
 服务端受 OAuth 保护。添加服务时，ZCode 会打开灵光记授权页
-（`www.lynse.cn/mcp/authorize`），用微信或手机号登录并确认 `meetings:read`
+（`mcp.lynse.cn/authorize`），用微信或手机号登录并确认 `lynse:read`
 授权即可。Lynse 凭据不会出现在聊天、工具参数或插件配置中，Agent 只持有
 可随时撤销的 OAuth 令牌。
 

@@ -7,7 +7,8 @@
   "description_en": "Search Lynse cloud meetings, transcripts, summaries, folders and todos with account authorization.",
   "source": "lynse",
   "type": "mcp",
-  "version": "0.2.1",
+  "auth_mode": "server-side",
+  "version": "0.2.3",
   "minWorkbuddyVersion": "4.24.0",
   "examples_zh": [
     "找出上周产品评审会议的总结和待办",
@@ -18,5 +19,14 @@
     "Find the summary and action items from last week's product review.",
     "Search meetings about pricing and show the relevant transcripts.",
     "Propose a meeting organization plan and wait for my confirmation before applying it."
-  ]
+  ],
+  "server_auth": {
+    "auth_type": "mcp_oauth",
+    "data": {
+      "mcp_oauth": {
+        "server_url": "https://mcp.lynse.ai/mcp",
+        "scopes": "lynse:read lynse:write"
+      }
+    }
+  }
 }

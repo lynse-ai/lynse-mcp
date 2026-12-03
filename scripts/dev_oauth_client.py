@@ -67,7 +67,7 @@ class Handler(BaseHTTPRequestHandler):
                 del flows[key]
         try:
             if parsed.path == "/":
-                backend = escape(os.environ.get("LYNSE_ACCOUNT_API_ORIGIN", "https://gapp.lynse.cn"))
+                backend = escape(os.environ.get("LYNSE_ACCOUNT_API_ORIGIN", "https://api-en.lynse.ai"))
                 return self.page("Lynse MCP 本地调试", f'''<p>账号后端：<code>{backend}</code></p>
                     <p>MCP：<code>{escape(RESOURCE)}</code></p>
                     <p>点击后进入官网登录页，登录并允许访问后会返回此处验证授权。</p>

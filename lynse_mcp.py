@@ -30,7 +30,7 @@ from pydantic import Field
 from lynse import LynseAPI, LynseAPIError, TRANSCRIPTION_OPERATIONS
 from lynse_auth import LocalAuthFlow, auth_status
 
-MCP_VERSION = "0.2.1"
+MCP_VERSION = "0.2.3"
 
 
 Days = Annotated[int, Field(ge=1, le=3650, description="Number of recent days to query.")]

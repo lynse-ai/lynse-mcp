@@ -71,7 +71,7 @@ def activate():
         raise SystemExit('Homepage changed concurrently; inspect the website deployment')
     record = {'release': str(release), 'image': os.environ['LYNSE_MCP_IMAGE'],
               'previous_release': previous, 'nginx_backup': str(backup),
-              'homepage_sha256': digest, 'resource': 'https://www.lynse.cn/mcp',
+              'homepage_sha256': digest, 'resource': 'https://mcp.lynse.cn/mcp',
               'account_backend': 'https://api.lynse.cn'}
     (base / 'last-deployment.json').write_text(json.dumps(record, indent=2))
     print(json.dumps(record))

@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 
 from lynse_account import AccountBackend, AccountError, AccountLynseAPI
 from lynse import LynseAPIError
-from lynse_remote import API_PATH, Settings, create_app
+from lynse_remote import API_PATH, READ, WRITE, Settings, create_app
 from lynse_oauth_store import fingerprint
 from lynse_test_client import TestOAuthClient
 
@@ -86,7 +86,8 @@ class AccountOAuthTests(unittest.TestCase):
                   'code_challenge_method': 'S256', 'scope': scopes, 'state': 'client-state', 'resource': RESOURCE}
         response = self.client.get('/authorize', params=params, follow_redirects=False)
         self.assertEqual(response.status_code, 302, response.text)
-        ticket = parse_qs(urlsplit(response.headers['location']).query)['ticket'][0]
+        location = urlsplit(response.headers['location'])
+        ticket = parse_qs(location.query)['ticket'][0]
         browser = web or self.web
         context = browser.get(API_PATH + '/context', params={'ticket': ticket})
         self.assertEqual(context.status_code, 200, context.text)
@@ -142,6 +143,25 @@ class AccountOAuthTests(unittest.TestCase):
         self.assertEqual(r.status_code, 401)
         self.assertIn('/.well-known/oauth-protected-resource/mcp', r.headers['www-authenticate'])
         self.assertEqual(self.rpc('a-lynse-login-token', 'tools/list').status_code, 401)
+
+    def test_resource_metadata_advertises_all_scopes_for_client_registration(self):
+        resource = self.client.get('/.well-known/oauth-protected-resource/mcp').json()
+        self.assertEqual(resource['scopes_supported'], [READ, WRITE])
+        # Clients register the scopes advertised by the resource; authorizing must then
+        # accept the write scope instead of returning invalid_scope.
+        self.start(scopes=' '.join(resource['scopes_supported']))
+
+    def test_registration_without_scope_accepts_all_supported_scopes(self):
+        r = self.client.post('/register', json={
+            'client_name': 'WorkBuddy Connector',
+            'redirect_uris': ['https://open.workbuddy.cn/oauth/callback/connectivity'],
+            'token_endpoint_auth_method': 'none',
+            'grant_types': ['authorization_code', 'refresh_token'], 'response_types': ['code'],
+        })
+        self.assertEqual(r.status_code, 201, r.text)
+        client = r.json()
+        self.assertEqual(client['scope'], f'{READ} {WRITE}')
+        self.start(client, scopes=f'{READ} {WRITE}')
 
     def test_remote_profile_filters_secrets_and_write_grant_can_return_meetings_to_unfiled(self):
         flow = self.grant(scopes='lynse:read lynse:write')

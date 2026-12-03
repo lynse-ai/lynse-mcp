@@ -2,11 +2,35 @@
 
 部署日期：2026-10-09。通过腾讯云官方 CLI 的 TAT `RunCommand` / `DescribeInvocationTasks` 完成上传、构建、测试和接入。
 
+## 版本可追溯性与 Token 兼容说明（本次发版候选 0.2.3）
+
+- 远端 Git tag 目前只到 `v0.2.1`；生产在 2026-11-17 两次增量补丁后自称 v0.2.2（最终镜像 `ai-test-20261119-221504`），**未打 `v0.2.2` tag、无独立 tag**。上面标为 v0.2.2 的发布段落指的就是这些镜像，不是源码 tag。
+- 本仓库 HEAD 候选为 **0.2.3**：包含上述生产补丁集、后续域名迁移代码/部署改动和 WorkBuddy 连接器元信息修复，因此不复用 v0.2.2 编号。SSO/OIDC 休眠代码已拆到 `release/0.2.3-sso` 分支，不在本候选内。
+- resource 严格相等校验保持不变。2026-11-13 域名迁移前签发、此后未刷新的存量 token 升级后会收到 401 并要求重新授权；按 90 天授权绝对期，这批凭证预计在 **2026-12-13 前**自然归零。无需为本次升级强制全局掉线，也不放宽校验。
+
+## 2026-11-19 发布（write scope + 海外后台域名）
+
+发布目录 `/opt/lynse-mcp-ai-test/releases/ai-test-20261119-221504`，tar.gz sha256 `87abd1c2a45f8ef38532cf8afb7017eb802f06329a93068386d0de388edfd49a`。`scripts/deploy_ai_test.sh` 全流程成功：本地 94 项测试 OK，容器内 86 项测试 OK（skipped=3），滚动重建后健康检查通过，Nginx `nginx -t` 通过。`last-deployment.json` 记录 resource `https://mcp.lynse.ai/mcp`、account_backend `https://api-en.lynse.ai`。
+
+本次把国际版账号后台从 `https://gapp.lynse.cn` 迁到 `https://api-en.lynse.ai`。`deploy/install-lynse-ai-test.sh` 会识别旧值、备份原 env 到 `/etc/lynse-mcp-ai-test/environment.bak-gapp-20261119` 后原位改写，保留加密密钥与数据卷。同步升级 v0.2.2 的 write 补丁：RFC 9728 PRM 声明 `lynse:read` + `lynse:write`，DCR 默认 scope 也包含两者。
+
+公网验证：`https://mcp.lynse.ai/.well-known/oauth-protected-resource/mcp` 返回 `scopes_supported: ["lynse:read","lynse:write"]`；授权服务元数据同样声明两个 scope；`https://mcp.lynse.ai/mcp` 未认证返回 401 且挑战指向正确资源元数据；`https://api-en.lynse.ai/api/business/customer/current` 返回正常业务响应。旧的只读授权不会自动升级，WorkBuddy/CLI 需要撤销后重新授权才能写。
+
+## 2026-11-13 发布（v0.2.1 工作树 + 新入口）
+
+发布目录 `/opt/lynse-mcp-ai-test/releases/ai-test-20261113-155322`，`scripts/deploy_ai_test.sh` 全流程（TAT 33,000 字节对齐分块 → sha256 校验 → 镜像构建 → 容器内 82 项测试 OK（skipped=3）→ 滚动重建 → 健康检查 → 激活 Nginx，`last-deployment.json` resource `https://mcp.lynse.ai/mcp`）。首次尝试失败：`deploy/install-lynse-ai-test.sh` 的既有环境断言仍硬编码旧 `www.lynse.ai/mcp`，与新 env 冲突（AssertionError，发生在镜像构建之前，服务未受影响）；断言改为 `mcp.lynse.ai/mcp` 后重跑成功。本地 89 项测试通过。公网验证：新入口 401、元数据/issuer 指向 `mcp.lynse.ai`、授权页 200；`www.lynse.ai/mcp` 继续 401 代理。
+
+## 2026-11-13 MCP 入口迁至 mcp.lynse.ai
+
+`LYNSE_MCP_PUBLIC_URL` 切换为 `https://mcp.lynse.ai/mcp`（env 备份 `/root/environment.bak-20261113-mcp-host`），容器滚动重建。Cloudflare 新增代理记录 `mcp.lynse.ai` CNAME `www.lynse.ai`；源站 nginx（`sites-enabled/revelspark`，备份 `/root/revelspark.bak-20261113-mcp-host`）追加 `mcp.lynse.ai` 80/443 server 块，复用 `lynse-mcp-ai-test` snippet，证书为新 lineage `/etc/letsencrypt/live/mcp.lynse.ai/`（certbot HTTP-01 经 Cloudflare 代理签发，自动续期继承）。旧地址 `www.lynse.ai/mcp` 继续代理同一容器：`verify_token` 用当前 resource 铸造 AccessToken，已签发授权不受影响；但 token 端点与授权请求校验 `resource == LYNSE_MCP_PUBLIC_URL`，旧地址上的**新授权/刷新**会返回 `invalid_target`，客户端须改用新地址重新授权。
+
+公网验证：`/mcp` 401 且 `WWW-Authenticate` 指向 `https://mcp.lynse.ai/.well-known/oauth-protected-resource/mcp`；发现文档 issuer `https://mcp.lynse.ai/`；`/platform/oauth` 200。
+
 ## 使用
 
-- 网页调试入口：<https://www.lynse.ai/platform/oauth/test>。
-- MCP 客户端填写：<https://www.lynse.ai/mcp>，认证选择 OAuth。
-- 账号接口：`https://gapp.lynse.cn`，使用测试环境账号手机验证码登录。
+- 网页调试入口：<https://mcp.lynse.ai/platform/oauth/test>。
+- MCP 客户端填写：<https://mcp.lynse.ai/mcp>，认证选择 OAuth。
+- 账号接口：`https://api-en.lynse.ai`，使用海外环境账号手机验证码登录。
 - `/platform/oauth` 需从测试入口或 MCP 客户端跳转，直接访问没有有效授权请求。
 - 网页测试仅申请 `lynse:read`；授权后检查授权码兑换、MCP 初始化、工具发现，并关闭会话、撤销此次授权，不自动读取会议。
 - 微信登录未启用；未完成真实账号短信登录或 ChatGPT/Muse/WorkBuddy 联调。当前授权为 90 天绝对期 + 30 天空闲滑动轮换（`LYNSE_MCP_GRANT_DAYS` / `LYNSE_MCP_REFRESH_IDLE_DAYS` 可调）；闲置 30 天或到期后需重新授权，上游业务凭据过期时回官网重新登录即可刷新。

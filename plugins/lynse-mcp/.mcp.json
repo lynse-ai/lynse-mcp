@@ -2,7 +2,7 @@
   "mcpServers": {
     "lynse": {
       "type": "http",
-      "url": "https://www.lynse.cn/mcp",
+      "url": "https://mcp.lynse.cn/mcp",
       "enabled": true,
       "timeoutMs": 60000
     }

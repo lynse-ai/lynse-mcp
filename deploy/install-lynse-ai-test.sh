@@ -8,13 +8,16 @@ chmod 700 /etc/lynse-mcp-ai-test
 python3 - <<'PY'
 import base64
 import os
+import shutil
 from pathlib import Path
 p = Path('/etc/lynse-mcp-ai-test/environment')
+api_origin = 'https://api-en.lynse.ai'
+legacy_api_origin = 'https://gapp.lynse.cn'
 if not p.exists():
     values = {
-        'LYNSE_MCP_PUBLIC_URL': 'https://www.lynse.ai/mcp',
+        'LYNSE_MCP_PUBLIC_URL': 'https://mcp.lynse.ai/mcp',
         'LYNSE_WEB_ORIGIN': 'https://www.lynse.ai',
-        'LYNSE_ACCOUNT_API_ORIGIN': 'https://gapp.lynse.cn',
+        'LYNSE_ACCOUNT_API_ORIGIN': api_origin,
         'LYNSE_MCP_DATABASE': '/data/oauth.sqlite3',
         'LYNSE_MCP_ENCRYPTION_KEY': base64.urlsafe_b64encode(os.urandom(32)).decode(),
         'LYNSE_WECHAT_CALLBACK_URL': '',
@@ -25,9 +28,17 @@ if not p.exists():
         out.write(''.join(k+'='+v+'\n' for k,v in values.items()))
 else:
     values = dict(line.split('=',1) for line in p.read_text().splitlines() if '=' in line)
-    assert values.get('LYNSE_MCP_PUBLIC_URL') == 'https://www.lynse.ai/mcp'
-    assert values.get('LYNSE_ACCOUNT_API_ORIGIN') == 'https://gapp.lynse.cn'
+    assert values.get('LYNSE_MCP_PUBLIC_URL') == 'https://mcp.lynse.ai/mcp'
     assert values.get('LYNSE_MCP_TEST_UI') == '1'
+    current = values.get('LYNSE_ACCOUNT_API_ORIGIN')
+    if current not in (api_origin, legacy_api_origin):
+        raise AssertionError('Unexpected LYNSE_ACCOUNT_API_ORIGIN: ' + str(current))
+    if current != api_origin:
+        shutil.copy2(p, str(p) + '.bak-gapp-20261119')
+        values['LYNSE_ACCOUNT_API_ORIGIN'] = api_origin
+        fd = os.open(p, os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as out:
+            out.write(''.join(k+'='+v+'\n' for k,v in values.items()))
 print('Test environment prepared; encryption key retained privately')
 PY
 docker compose -p lynse-mcp-ai-test -f deploy/compose-lynse-ai-test.yml config --quiet

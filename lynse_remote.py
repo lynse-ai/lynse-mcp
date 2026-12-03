@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.middleware.client_auth import AuthenticationError, ClientAuthenticator
 from mcp.server.auth.handlers.revoke import RevocationRequest
-from mcp.server.auth.routes import cors_middleware
+from mcp.server.auth.routes import build_resource_metadata_url, cors_middleware, create_protected_resource_routes
 from mcp.server.auth.provider import (
     AccessToken, AuthorizationCode, AuthorizationParams, AuthorizeError,
     RefreshToken, RegistrationError, TokenError, construct_redirect_uri,
@@ -684,8 +684,11 @@ def create_app(settings: Settings, backend=None):
                            auth=AuthSettings(
                                issuer_url=provider.issuer, resource_server_url=settings.resource,
                                required_scopes=[READ],
+                               # WorkBuddy registers without a scope and then requests
+                               # lynse:read + lynse:write at authorization.
                                client_registration_options=ClientRegistrationOptions(
-                                   enabled=True, valid_scopes=[READ, WRITE], default_scopes=[READ]),
+                                   enabled=True, valid_scopes=[READ, WRITE],
+                                   default_scopes=[READ, WRITE]),
                                revocation_options=RevocationOptions(enabled=True)))
     bridge = WebsiteBridge(provider)
     server.custom_route(API_PATH + "/{action}", methods=["GET", "POST"])(bridge.handle)
@@ -706,6 +709,13 @@ def create_app(settings: Settings, backend=None):
             allowed_origins=[settings.web_origin, secure_origin(settings.resource)]))
     app.routes[:] = [Route("/revoke", endpoint=cors_middleware(revocation_handler(provider), ["POST", "OPTIONS"]),
         methods=["POST", "OPTIONS"]) if getattr(route, "path", None) == "/revoke" else route for route in app.routes]
+    # RFC 9728 scopes_supported lists every scope the resource accepts; clients
+    # use it to register, so advertising only lynse:read makes write unusable.
+    metadata_path = build_resource_metadata_url(settings.resource).path
+    metadata_route = create_protected_resource_routes(
+        resource_url=settings.resource, authorization_servers=[provider.issuer],
+        scopes_supported=[READ, WRITE])[0]
+    app.routes[:] = [metadata_route if getattr(route, "path", None) == metadata_path else route for route in app.routes]
     app.add_middleware(OAuthSecurityMiddleware, provider=provider)
     app.state.oauth_provider = provider
     return app

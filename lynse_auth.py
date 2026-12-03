@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from lynse import LynseAPI, LynseAPIError
 
 
-DEFAULT_API_HOST = "https://gapp.lynse.cn"
+DEFAULT_API_HOST = "https://api-en.lynse.ai"
 
 
 def _default_api_host() -> str:

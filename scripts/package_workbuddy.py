@@ -11,6 +11,25 @@ FILES = ("connector-meta.json", "mcp.json", "icon.png")
 MAX_BYTES = 20_000_000
 
 
+def _mcp_oauth(metadata: dict) -> dict:
+    """Return the server-side OAuth block, rejecting credentials or unknown fields."""
+    server_auth = metadata.get("server_auth")
+    if metadata.get("auth_mode") != "server-side" or not isinstance(server_auth, dict):
+        raise ValueError("connector-meta.json must declare auth_mode=server-side and server_auth")
+    if server_auth.get("auth_type") != "mcp_oauth" or set(server_auth) - {"auth_type", "data"}:
+        raise ValueError("connector-meta.json server_auth must use auth_type=mcp_oauth")
+    data = server_auth.get("data")
+    if not isinstance(data, dict) or set(data) != {"mcp_oauth"}:
+        raise ValueError("connector-meta.json server_auth.data must contain only mcp_oauth")
+    block = data["mcp_oauth"]
+    if not isinstance(block, dict) or set(block) - {"server_url", "scopes"}:
+        raise ValueError("connector-meta.json server_auth.data.mcp_oauth has unsupported fields")
+    scopes = block.get("scopes")
+    if scopes is not None and (not isinstance(scopes, str) or not scopes.strip()):
+        raise ValueError("connector-meta.json server_auth.data.mcp_oauth.scopes must be a space-separated string")
+    return block
+
+
 def build_package(source: Path, output: Path, *, url: str | None = None) -> dict:
     metadata = json.loads((source / FILES[0]).read_text(encoding="utf-8"))
     config = json.loads((source / FILES[1]).read_text(encoding="utf-8"))
@@ -26,13 +45,19 @@ def build_package(source: Path, output: Path, *, url: str | None = None) -> dict
     if len(servers) != 1:
         raise ValueError("WorkBuddy requires exactly one MCP server")
     server = next(iter(servers.values()))
+    mcp_oauth = _mcp_oauth(metadata)
     if url is not None:
-        server["url"] = url
+        server["url"] = mcp_oauth["server_url"] = url
     if server.get("type") != "streamableHttp" or set(server) - {"type", "url", "timeout"}:
         raise ValueError("This package uses remote OAuth without embedded credentials or runtime")
     endpoint = urlsplit(server.get("url", ""))
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
         raise ValueError("The remote endpoint must be an HTTPS URL without credentials, query or fragment")
+    auth_endpoint = urlsplit(str(mcp_oauth.get("server_url", "")))
+    if auth_endpoint.scheme != "https" or not auth_endpoint.hostname or auth_endpoint.username or auth_endpoint.password or auth_endpoint.query or auth_endpoint.fragment:
+        raise ValueError("server_auth.data.mcp_oauth.server_url must be an HTTPS URL without credentials, query or fragment")
+    if mcp_oauth["server_url"] != server["url"]:
+        raise ValueError("server_auth.data.mcp_oauth.server_url must match the MCP endpoint")
     payloads = {
         FILES[0]: (json.dumps(metadata, ensure_ascii=False, indent=2) + "\n").encode(),
         FILES[1]: (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode(),

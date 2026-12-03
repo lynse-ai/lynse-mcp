@@ -59,9 +59,9 @@ docker compose up -d --build
 
 | 变量 | 说明 |
 | --- | --- |
-| `LYNSE_MCP_PUBLIC_URL` | MCP 公网地址，必须以 `/mcp` 结尾（如 `https://www.lynse.cn/mcp`） |
+| `LYNSE_MCP_PUBLIC_URL` | MCP 公网地址，必须以 `/mcp` 结尾（如 `https://mcp.lynse.cn/mcp`） |
 | `LYNSE_WEB_ORIGIN` | 官网 origin，无路径无尾斜杠 |
-| `LYNSE_ACCOUNT_API_ORIGIN` | 账号后端 origin（正式 `https://api.lynse.cn`，测试 `https://gapp.lynse.cn`） |
+| `LYNSE_ACCOUNT_API_ORIGIN` | 账号后端 origin（正式 `https://api.lynse.cn`，海外 `https://api-en.lynse.ai`） |
 | `LYNSE_MCP_ENCRYPTION_KEY` | store 加密密钥（必填，base64，泄露即等同全部授权泄露） |
 | `LYNSE_MCP_DATABASE` | SQLite 路径，容器内固定 `/data/oauth.sqlite3` |
 | `LYNSE_MCP_GRANT_DAYS` / `LYNSE_MCP_REFRESH_IDLE_DAYS` | 授权绝对期（默认 90）/ 空闲滑动期（默认 30），空闲不得超过绝对期 |
@@ -78,7 +78,7 @@ docker compose up -d --build
 
 ENV_EXAMPLE = """# Lynse MCP authorization service configuration (copy to .env)
 # All origins must be https, no path, no trailing slash.
-LYNSE_MCP_PUBLIC_URL=https://www.lynse.cn/mcp
+LYNSE_MCP_PUBLIC_URL=https://mcp.lynse.cn/mcp
 LYNSE_WEB_ORIGIN=https://www.lynse.cn
 LYNSE_ACCOUNT_API_ORIGIN=https://api.lynse.cn
 # Required: base64 key, e.g. python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())"

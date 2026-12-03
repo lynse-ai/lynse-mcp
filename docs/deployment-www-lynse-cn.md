@@ -1,17 +1,57 @@
 # www.lynse.cn 国内 MCP 部署记录
 
-最新更新：2026-10-31 在同一实例 `i-uf6j5zu4kakq7pwsnxpt` 完成安全修复、CLI 1.8.5 和 MCP Apps 上线，见 [更新与回退记录](deployment-www-lynse-cn-2026-10-31.md)。下文保留 2026-10-10 的首次部署记录。
+最新更新：2026-11-17 17:02 更新授权页静态资源（WorkBuddy 官方圆角方形图标）；同日发布 v0.2.2，修复 WorkBuddy 自测的 `invalid_scope`（PRM 现在同时声明 `lynse:read` 和 `lynse:write`）。此前 2026-11-13 MCP 入口迁至 `mcp.lynse.cn`；2026-10-31 在同一实例 `i-uf6j5zu4kakq7pwsnxpt` 完成安全修复、CLI 1.8.5 和 MCP Apps 上线，见 [更新与回退记录](deployment-www-lynse-cn-2026-10-31.md)。
 
 2026-10-10 通过已配置的阿里云 CLI OAuth profile 和 ECS 云助手完成部署。没有在聊天、脚本参数或上传包中传递阿里云密钥、业务 Token 或 MCP 加密密钥。
+
+## 版本可追溯性与 Token 兼容说明（本次发版候选 0.2.3）
+
+- 远端 Git tag 目前只到 `v0.2.1`；生产在 2026-11-17 两次增量补丁后自称 v0.2.2（最终镜像 `lynse-mcp-cn:20261117-162155`），**未打 `v0.2.2` tag、无独立 tag**。上面标为 v0.2.2 的发布段落指的就是这些镜像，不是源码 tag。
+- 本仓库 HEAD 候选为 **0.2.3**：包含上述生产补丁集、后续域名迁移代码/部署改动和 WorkBuddy 连接器元信息修复，因此不复用 v0.2.2 编号。SSO/OIDC 休眠代码已拆到 `release/0.2.3-sso` 分支，不在本候选内。
+- resource 严格相等校验保持不变。2026-11-13 域名迁移前签发、此后未刷新的存量 token 升级后会收到 401 并要求重新授权；按 90 天授权绝对期，这批凭证预计在 **2026-12-13 前**自然归零。无需为本次升级强制全局掉线，也不放宽校验。
+
+## 2026-11-17 授权页静态更新（WorkBuddy 官方图标）
+
+17:02 只更新 `current/web/` 的官网授权页静态资源，未重建镜像、未重启 MCP 容器、未改动 Nginx 配置。源码在 RevelSpark `src/pages/McpOAuthPage.tsx`：左侧 Lynse 图标改为满幅 `object-cover`，右侧按 `client_name` 匹配 WorkBuddy 时改用官方开放平台圆角方形应用图标（324×324 PNG，取自 `https://openplatform-cdn.codebuddy.cn/open/static/images/1786973212056_10qf4g.png`），其他客户端仍显示盾牌。图标通过 `import` 打进 Vite 产物，随授权页自带资源发布，不依赖营销站 `/assets/`。
+
+`dist-mcp-auth/` 产物：`mcp-auth.html`、`assets/mcp-auth-B07PeGBK.js`（165,758 B）、`assets/mcp-auth-CP4l_3F3.css`（78,246 B）、`assets/workbuddy-icon-Imtex1mJ.png`（33,076 B）。tar.gz 104,466 B（sha256 `bf8deaff45330f29814c9ce543d48c3452871573c7dbe8c98839794d186d6785`），5 片 `SendFile` 上传，逐文件 `sha256sum -c` 校验通过。旧 `mcp-auth-DJ1RTuR5.js` / `mcp-auth-CmllyXI2.css` 保留，`mcp-auth.html` 备份为 `/opt/lynse-mcp-cn/backups/mcp-auth.html.bak-20261117-170256`。
+
+回退：`cp -a /opt/lynse-mcp-cn/backups/mcp-auth.html.bak-20261117-170256 /opt/lynse-mcp-cn/current/web/mcp-auth.html && nginx -t && systemctl reload nginx`。
+
+公网验证：`www.lynse.cn` 与 `mcp.lynse.cn` 的 `/platform/oauth` 均 200 且引用新 hash；JS/CSS/PNG 均 200 且内容类型正确；浏览器模拟 WorkBuddy context 后两个图标 `naturalWidth` 为 152 / 324，无失败请求。授权页保持 `no-store`，新 hash 文件名绕开 `/platform/oauth-static/` 的 immutable 缓存。仅国内生产环境更新，`www.lynse.ai` 测试环境授权页仍是旧版。
+
+## 2026-11-17 发布（v0.2.2，PRM 声明读写 scope）
+
+当日分两次增量发布，最终 release `/opt/lynse-mcp-cn/releases/20261117-162155`，镜像 `lynse-mcp-cn:20261117-162155`；`current` 已切换，容器健康检查通过，Nginx `nginx -t` 通过，`last-deployment.json` resource 仍为 `https://mcp.lynse.cn/mcp`。容器内 84 项测试 OK（skipped=3）。
+
+第一次 `20261117-161301`：覆盖 `lynse_remote.py`、`lynse_mcp.py`（版本 0.2.2）和 `tests/test_account_oauth.py`，把 RFC 9728 资源元数据的 `scopes_supported` 改为 `["lynse:read","lynse:write"]`（授权服务元数据本来就声明两个）。公网 PRM 已返回两个 scope，但 WorkBuddy 自测仍报同样错误。
+
+第二次 `20261117-162155`：检查授权库中 WorkBuddy 新注册的客户端，发现 DCR 请求不带 `scope`，服务端 `default_scopes=[READ]` 把客户端登记成只读；随后 `/authorize` 又按连接器元信息申请 `lynse:read lynse:write`，因此 SDK 返回 `invalid_scope`。改为 `default_scopes=[READ, WRITE]`，`required_scopes` 仍为 `lynse:read`，用户授权页确认的 scope 不变。补丁 tar.gz 21,353 字节（sha256 `3b7a423124a1dde4daf2fad4942199553c6abf76be9c4ac9e8210e56e978b2e6`），单次 `SendFile` 上传。
+
+部署前用 SQLite backup API 备份授权库到 `/data/backup-20261117-161301-pre-prm.sqlite3`。公网验证：PRM 返回两个 scope；按 WorkBuddy 的方式做不带 `scope` 的 DCR，客户端登记为 `lynse:read lynse:write`；以两个 scope 请求 `/authorize` 返回 302 到官网授权页，不再出现 `invalid_scope`；`/mcp` 未认证 401，`/platform/oauth` 200。测试客户端随后已从授权库删除。
+
+回退：`export LYNSE_MCP_IMAGE=lynse-mcp-cn:20261117-161301 && docker compose -p lynse-mcp-cn -f /opt/lynse-mcp-cn/releases/20261117-161301/deploy/compose-lynse-cn.yml up -d --no-build`（回到 PRM 修复、仍可只读）；如需彻底回到本次修复前，用 `lynse-mcp-cn:20261113-155342`。Nginx include 备份为 `/opt/lynse-mcp-cn/backups/20261117-082301-gw.conf`。
+
+## 2026-11-13 发布（v0.2.1 工作树 + 新入口）
+
+发布目录 `/opt/lynse-mcp-cn/releases/20261113-155342`，镜像 `lynse-mcp-cn:20261113-155342`；`current` 指针已切换，容器 `healthy`，Nginx `nginx -t` 通过，`last-deployment.json` resource `https://mcp.lynse.cn/mcp`。白名单归档 248,667 字节（sha256 `ebc386f3b57b8b5250473043ff461cc1f91f4a5db303c5c30265e2be9b0edc9d`），经阿里云 CLI 云助手 `SendFile` 11 片上传（每片 24,000 字节）、合并后 sha256 校验一致，再由 `RunCommand` 执行 `install-lynse-cn.sh`：镜像构建（依赖层全缓存）、容器内 82 项测试 OK（skipped=3）、滚动重建、健康检查、激活 Nginx。首次尝试失败：staging 漏带 `lynse_test_client.py`（`test_account_oauth.py` 依赖，Dockerfile-cn 的 COPY 白名单不含它，但历史 release 会额外带上），单独 `SendFile` 补传并校验 sha256 后重跑成功。另修复 `install-lynse-cn.sh` 环境校验硬编码的旧 `www.lynse.cn/mcp`（否则与新 env 冲突直接拒装）。本地 89 项测试通过。公网验证：新入口 401 且元数据/issuer 指向 `mcp.lynse.cn`、授权页 200；`www.lynse.cn/mcp` 继续 401 代理。
+
+回退：`export LYNSE_MCP_IMAGE=lynse-mcp-cn:20261111-185623 && docker compose -p lynse-mcp-cn -f /opt/lynse-mcp-cn/releases/<旧 release>/deploy/compose-lynse-cn.yml up -d --no-build`。
+
+## 2026-11-13 MCP 入口迁至 mcp.lynse.cn
+
+`LYNSE_MCP_PUBLIC_URL` 切换为 `https://mcp.lynse.cn/mcp`（env 备份 `/etc/lynse-mcp-cn/environment.bak-20261113-mcp-host`），容器以既有镜像 `lynse-mcp-cn:20261111-185623` 滚动重建。DNS、证书与 `server_name mcp.lynse.cn` server 块此前已就绪，本次仅切换 env。旧地址 `www.lynse.cn/mcp` 继续代理同一容器：已签发授权不受影响；但 token 端点与授权请求校验 `resource == LYNSE_MCP_PUBLIC_URL`，旧地址上的**新授权/刷新**会返回 `invalid_target`，客户端须改用新地址重新授权。
+
+公网验证：`/mcp` 401 且 `WWW-Authenticate` 指向 `https://mcp.lynse.cn/.well-known/oauth-protected-resource/mcp`；发现文档 issuer `https://mcp.lynse.cn/`；`/platform/oauth` 200。
 
 ## 地址与实例
 
 | 项目 | 当前值 |
 | --- | --- |
-| MCP 正式入口 | `https://www.lynse.cn/mcp` |
-| OAuth issuer | `https://www.lynse.cn/` |
+| MCP 正式入口 | `https://mcp.lynse.cn/mcp`（2026-11-13 起；旧 `www.lynse.cn/mcp` 继续代理） |
+| OAuth issuer | `https://mcp.lynse.cn/`（2026-11-13 起） |
 | 正式账号接口 | `https://api.lynse.cn` |
-| 官网授权页 | `https://www.lynse.cn/platform/oauth`，从客户端进入 |
+| 官网授权页 | `https://www.lynse.cn/platform/oauth` 或 `https://mcp.lynse.cn/platform/oauth`，从客户端进入 |
 | ECS 公网 IP | `47.101.165.66` |
 | ECS 实例 | `lynse-web` / `i-uf6j5zu4kakq7pwsnxpt` |
 | 地域 | `cn-shanghai` |
@@ -19,7 +59,7 @@
 | Compose 项目 | `lynse-mcp-cn` |
 | 容器 | `lynse-mcp-cn-mcp-1` |
 | 本机监听 | `127.0.0.1:18001` → 容器 `8000` |
-| 当前镜像 | `lynse-mcp-cn:20261010-072029` |
+| 当前镜像 | `lynse-mcp-cn:20261117-162155` |
 
 生产和 `www.lynse.ai` 测试环境分别保存授权、数据库和加密密钥。正式账号必须重新授权，测试账号授权不会迁移到正式环境。微信登录和可选网页测试客户端未启用。
 
@@ -27,7 +67,7 @@
 
 | 用途 | 路径 |
 | --- | --- |
-| 当前 release | `/opt/lynse-mcp-cn/releases/20261010-072029` |
+| 当前 release | `/opt/lynse-mcp-cn/releases/20261117-162155` |
 | 当前指针 | `/opt/lynse-mcp-cn/current` |
 | 授权页与资源 | `/opt/lynse-mcp-cn/current/web` |
 | Compose | `/opt/lynse-mcp-cn/current/deploy/compose-lynse-cn.yml` |
@@ -112,7 +152,7 @@ docker compose -p lynse-mcp-cn -f /opt/lynse-mcp-cn/current/deploy/compose-lynse
 ## WorkBuddy 国内包
 
 ```sh
-python3 scripts/package_workbuddy.py --url https://www.lynse.cn/mcp --output dist/lynse-workbuddy-cn.zip
+python3 scripts/package_workbuddy.py --url https://mcp.lynse.cn/mcp --output dist/lynse-workbuddy-cn.zip
 ```
 
-当前 ZIP 为 **59,447 字节**，解压 **62,130 字节**，仅有 `connector-meta.json`、`mcp.json`、`icon.png`，两者均小于 20 MB。原测试包保持连接 `www.lynse.ai`。正式账号在客户端运行时授权，包内不包含 Token。
+当前 ZIP 为 **59,535 字节**，解压 **62,356 字节**，仅有 `connector-meta.json`、`mcp.json`、`icon.png`，两者均小于 20 MB。元信息版本为 **0.2.2**，声明 `auth_mode: "server-side"`，`server_auth` 指向同一个 `mcp.lynse.cn` MCP 地址；测试包保持连接 `mcp.lynse.ai`。正式账号在客户端运行时授权，包内不包含 Token。

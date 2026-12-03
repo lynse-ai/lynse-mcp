@@ -33,8 +33,8 @@ workflows.
 ## Authorization
 
 The server is OAuth-protected. When you add the server, ZCode opens the
-Lynse authorization page (`www.lynse.cn/mcp/authorize`) where you sign in
-with WeChat or phone number and approve the `meetings:read` scope. Lynse
+Lynse authorization page (`mcp.lynse.cn/authorize`) where you sign in
+with WeChat or phone number and approve the `lynse:read` scope. Lynse
 credentials never appear in chat, tool arguments, or plugin configuration;
 only revocable OAuth tokens are used.
 

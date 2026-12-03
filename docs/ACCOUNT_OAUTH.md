@@ -1,17 +1,17 @@
 # 官网账号授权与 ECS 部署
 
-正式入口已部署为 `https://www.lynse.cn/mcp`，连接 `api.lynse.cn` 正式账号系统；测试入口为 `https://www.lynse.ai/mcp`，连接 `gapp.lynse.cn` 测试账号系统。ChatGPT、WorkBuddy 等支持远程 MCP OAuth 的客户端共用同一环境的 MCP 地址，不需要按客户端增加 Lynse 域名。客户端通过 `/register` 登记自己的 `redirect_uri`，通过 `/authorize` 跳转官网 `/platform/oauth`；用户登录并明确允许访问后，服务返回登记的客户端回调。HTTPS、loopback 本地回调和配置允许的桌面协议均可登记，授权时严格匹配已登记地址。
+正式入口为 `https://mcp.lynse.cn/mcp`，连接 `api.lynse.cn` 正式账号系统；海外入口为 `https://mcp.lynse.ai/mcp`，连接 `api-en.lynse.ai` 海外账号系统。旧入口 `www.lynse.cn/mcp`、`www.lynse.ai/mcp` 继续代理到同一服务，已建立会话不受影响，但新的 OAuth 授权必须使用新地址。ChatGPT、WorkBuddy 等支持远程 MCP OAuth 的客户端共用同一环境的 MCP 地址，不需要按客户端增加 Lynse 域名。客户端通过 `/register` 登记自己的 `redirect_uri`，通过 `/authorize` 跳转授权页面；用户登录并明确允许访问后，服务返回登记的客户端回调。HTTPS、loopback 本地回调和配置允许的桌面协议均可登记，授权时严格匹配已登记地址。
 
 官网代码在 RevelSpark 的 `src/pages/McpOAuthPage.tsx`，账号接口由 Python 服务的 `/platform/oauth/api/*` 提供，经官网 Nginx 同源代理。账号 Token 仅保存在服务端加密数据库；客户端收到独立、限权的 MCP Token。不能用本机 CLI 的共享 Key 启动多用户服务。
 
 ## 域名与回调
 
-| 用途 | 正式环境 | 测试环境 |
+| 用途 | 正式环境 | 海外环境 |
 | --- | --- | --- |
-| 业务账号接口 | `https://api.lynse.cn` | `https://gapp.lynse.cn` |
-| 现有 WorkBuddy 绑定回调 | `https://api.lynse.cn/api/auth/workbuddy/callback` | `https://gapp.lynse.cn/api/auth/workbuddy/callback` |
-| MCP 入口 | `https://www.lynse.cn/mcp`（已部署） | `https://www.lynse.ai/mcp`（已部署） |
-| 官网授权页面 | `https://www.lynse.cn/platform/oauth` | `https://www.lynse.ai/platform/oauth` |
+| 业务账号接口 | `https://api.lynse.cn` | `https://api-en.lynse.ai` |
+| 现有 WorkBuddy 绑定回调 | `https://api.lynse.cn/api/auth/workbuddy/callback` | `https://api-en.lynse.ai/api/auth/workbuddy/callback` |
+| MCP 入口 | `https://mcp.lynse.cn/mcp`（已部署） | `https://mcp.lynse.ai/mcp`（已部署） |
+| 官网授权页面 | `https://www.lynse.cn/platform/oauth` 或 `https://mcp.lynse.cn/platform/oauth` | `https://www.lynse.ai/platform/oauth` 或 `https://mcp.lynse.ai/platform/oauth` |
 | 可选微信登录回调 | `https://www.lynse.cn/platform/oauth/wechat`（未启用） | `https://www.lynse.ai/platform/oauth/wechat`（未启用） |
 | MCP 客户端回调 | 客户端提供的登记地址 | 客户端提供的测试登记地址 |
 
@@ -70,7 +70,7 @@ set +a
 .venv/bin/python scripts/dev_oauth_client.py
 ```
 
-官网使用 `npm run dev -- --host localhost --port 5173 --strictPort`。2026-10-09 的本地配置连接测试账号源 `https://gapp.lynse.cn`，需要测试环境账号。不要将 `.env.local` 中的加密密钥提交或粘贴到聊天。微信本地入口未启用。
+官网使用 `npm run dev -- --host localhost --port 5173 --strictPort`。当前本地配置连接海外账号源 `https://api-en.lynse.ai`，需要海外环境账号。不要将 `.env.local` 中的加密密钥提交或粘贴到聊天。微信本地入口未启用。
 
 ## 授权与运行边界
 
@@ -95,7 +95,7 @@ MCP Refresh Token 用于续发最长 15 分钟的 MCP Access Token；业务账�
 
 后端评审与交付可使用 [MCP 长期账号授权实施计划](BACKEND_MCP_REFRESH_PLAN.md)；其中 MCP 侧的本地寿命模型（绝对期与空闲期分离、重放吊销、客户端记录续存）已随本版本落地，后端接口本身仍是待评审方案。
 
-`resource` 是必填参数，授权请求、授权码兑换和刷新请求均须使用发现文档中的 MCP 资源地址。正式环境为 `https://www.lynse.cn/mcp`，测试环境为 `https://www.lynse.ai/mcp`，不能混用。缺失、空值或错误值返回 `invalid_target`，并在 `error_description` 中给出本实例要求的地址；Token 请求还会拒绝重复的 `resource`。保持资源绑定校验，第三方漏传参数应先作为客户端兼容性问题定位。
+`resource` 是必填参数，授权请求、授权码兑换和刷新请求均须使用发现文档中的 MCP 资源地址。正式环境为 `https://mcp.lynse.cn/mcp`，海外环境为 `https://mcp.lynse.ai/mcp`，不能混用。缺失、空值或错误值返回 `invalid_target`，并在 `error_description` 中给出本实例要求的地址；Token 请求还会拒绝重复的 `resource`。保持资源绑定校验，第三方漏传参数应先作为客户端兼容性问题定位。
 
 Muse 等客户端的验收应覆盖完整授权、`tools/list`、只读 `tools/call`、跨 15 分钟的 Token 刷新与会话连续调用、授权到期后的重新连接，以及撤销授权。元数据、DCR 或回调登记通过不代表完整接入成功。授权页面打不开时，先确认失败发生在哪个站点、哪个跳转环节及对应 HTTP 状态，再判断归属；不要记录包含票据、授权码或 Token 的完整 URL。
 

@@ -2,7 +2,7 @@
   "mcpServers": {
     "lynse": {
       "type": "streamableHttp",
-      "url": "https://www.lynse.ai/mcp",
+      "url": "https://mcp.lynse.ai/mcp",
       "timeout": 30000
     }
   }
