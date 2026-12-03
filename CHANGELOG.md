@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.3 (candidate; not yet tagged or released)
+## 0.2.3 (connector zips published 2026-12-03; Git tag pending)
+
+The WorkBuddy connector zips (`dist/lynse-workbuddy-cn.zip` → `lynse-mcp-workbuddy-cn-0.2.3.zip`, connector version 0.2.3) were published to https://www.lynse.cn/app/downloads on 2026-12-03 with the web 0.1.2 release (`releases/20261203-141610-web-0.1.2`); the Agent 配置 page advertises v0.2.3 (`MCP_CN_VERSION`). No Git tag or GitHub Release exists yet.
 
 Source tree at this version: the WorkBuddy/PRM/DCR fixes and the international domain migration. The SSO/OIDC work is **excluded** from this release; it lives on the `release/0.2.3-sso` branch for a later release.
 
