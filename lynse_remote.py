@@ -29,7 +29,7 @@ from pydantic import ValidationError
 from lynse import LynseAPIError
 
 from lynse_account import AccountBackend, AccountError, AccountLynseAPI
-from lynse_mcp import LynseMCPTools, create_server
+from lynse_mcp import LynseMCPTools, LynseToolError, create_server
 from lynse_oauth_store import OAuthStore, fingerprint
 from lynse_workbuddy_review import REVIEW_NAME, REVIEW_SUBJECT, WorkBuddyReview, WorkBuddyReviewAPI, review_dataset
 
@@ -62,15 +62,17 @@ class Settings:
     test_ui: bool = False
     grant_days: int = 90
     refresh_idle_days: int = 30
+    stateless_http: bool = False
+    allowed_origins: tuple[str, ...] = ()
     workbuddy_review: WorkBuddyReview | None = field(default=None, repr=False)
 
     def __post_init__(self):
         secure_origin(self.resource)
         if urlsplit(self.resource).path != "/mcp":
             raise ValueError("MCP public URL must use the /mcp path")
-        for origin in (self.web_origin, self.api_origin):
+        for origin in (self.web_origin, self.api_origin, *self.allowed_origins):
             if secure_origin(origin) != origin:
-                raise ValueError("Website/API origin must have no path or trailing slash")
+                raise ValueError("Website/API/allowed origin must have no path or trailing slash")
         if self.wechat_callback and self.wechat_callback != self.web_origin + "/platform/oauth/wechat":
             raise ValueError("WeChat callback must be the website's /platform/oauth/wechat page")
         if min(self.grant_days, self.refresh_idle_days) < 1 or self.refresh_idle_days > self.grant_days:
@@ -78,6 +80,10 @@ class Settings:
 
     @classmethod
     def from_env(cls):
+        extra_origins = tuple(
+            item.strip() for item in os.environ.get("LYNSE_MCP_ALLOWED_ORIGINS", "").split(",")
+            if item.strip()
+        )
         return cls(
             resource=os.environ.get("LYNSE_MCP_PUBLIC_URL", "https://mcp.lynse.cn/mcp"),
             web_origin=os.environ.get("LYNSE_WEB_ORIGIN", "https://www.lynse.cn"),
@@ -91,6 +97,8 @@ class Settings:
             test_ui=os.environ.get("LYNSE_MCP_TEST_UI", "0") == "1",
             grant_days=int(os.environ.get("LYNSE_MCP_GRANT_DAYS", "90")),
             refresh_idle_days=int(os.environ.get("LYNSE_MCP_REFRESH_IDLE_DAYS", "30")),
+            stateless_http=os.environ.get("LYNSE_MCP_STATELESS_HTTP", "0") == "1",
+            allowed_origins=extra_origins,
             workbuddy_review=WorkBuddyReview.from_env(),
         )
 
@@ -118,8 +126,9 @@ def authorization_view(grant_id: str, record: dict, now: float | None = None):
 class AccountOAuthProvider:
     def __init__(self, settings: Settings, store: OAuthStore, backend: AccountBackend):
         self.settings, self.store, self.backend = settings, store, backend
-        # Match the SDK's AnyHttpUrl canonical representation in both discovery documents.
-        self.issuer = secure_origin(settings.resource) + "/"
+        # Match RFC 8414/9207 canonical issuer form (no trailing slash); SDK 2.x
+        # AuthSettings preserves empty paths via url_preserve_empty_path=True.
+        self.issuer = secure_origin(settings.resource)
         self.review = settings.workbuddy_review
         self.review_generation = self._load_review_generation()
 
@@ -346,12 +355,12 @@ class AccountOAuthProvider:
     def principal(self):
         access = get_access_token()
         if not access or not access.subject or READ not in access.scopes:
-            raise ValueError("Connect through the website OAuth flow first")
+            raise LynseToolError("Connect through the website OAuth flow first")
         grant = self.store.get("grant", (access.claims or {}).get("grant_id", ""))
         if not self.grant_active(grant) or grant["subject"] != access.subject:
-            raise ValueError("Authorization expired or revoked; reconnect")
+            raise LynseToolError("Authorization expired or revoked; reconnect")
         if grant.get("upstream_expires", grant["expires"]) <= time.time():
-            raise ValueError("Lynse login expired; sign in again on the website to refresh this connection")
+            raise LynseToolError("Lynse login expired; sign in again on the website to refresh this connection")
         return access, grant
 
 
@@ -380,13 +389,13 @@ class AccountTools(LynseMCPTools):
         except LynseAPIError as exc:
             # Upstream error bodies can contain credentials/internal diagnostics.
             if exc.http_code in (401, 403):
-                raise ValueError("Lynse access denied or expired; reconnect through the website.") from None
-            raise ValueError("Lynse request failed; please try again later.") from None
+                raise LynseToolError("Lynse access denied or expired; reconnect through the website.") from None
+            raise LynseToolError("Lynse request failed; please try again later.") from None
 
     def _confirmed(self, confirm: bool, action: str):
         access, _ = self.provider.principal()
         if WRITE not in access.scopes:
-            raise ValueError("This connection has read permission only; authorize lynse:write to make changes")
+            raise LynseToolError("This connection has read permission only; authorize lynse:write to make changes")
         super()._confirmed(confirm, action)
 
 
@@ -769,6 +778,7 @@ def create_app(settings: Settings, backend=None):
     server = create_server(tools=AccountTools(provider), remote=True, auth_server_provider=provider,
                            auth=AuthSettings(
                                issuer_url=provider.issuer, resource_server_url=settings.resource,
+                               validate_token_resource=True,
                                required_scopes=[READ],
                                # WorkBuddy registers without a scope and then requests
                                # lynse:read + lynse:write at authorization.
@@ -788,11 +798,17 @@ def create_app(settings: Settings, backend=None):
         return JSONResponse({"status": "ok"})
     server.custom_route("/health", methods=["GET"])(health)
     host = urlsplit(settings.resource).netloc
-    app = server.streamable_http_app(streamable_http_path=urlsplit(settings.resource).path, json_response=True,
+    allowed_origins = list(dict.fromkeys((
+        settings.web_origin, secure_origin(settings.resource), *settings.allowed_origins,
+    )))
+    app = server.streamable_http_app(
+        streamable_http_path=urlsplit(settings.resource).path,
+        json_response=True,
+        stateless_http=settings.stateless_http,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=[host, host + ":443", urlsplit(settings.web_origin).netloc, "127.0.0.1:*", "localhost:*"],
-            allowed_origins=[settings.web_origin, secure_origin(settings.resource)]))
+            allowed_origins=allowed_origins))
     app.routes[:] = [Route("/revoke", endpoint=cors_middleware(revocation_handler(provider), ["POST", "OPTIONS"]),
         methods=["POST", "OPTIONS"]) if getattr(route, "path", None) == "/revoke" else route for route in app.routes]
     # RFC 9728 scopes_supported lists every scope the resource accepts; clients
@@ -802,6 +818,11 @@ def create_app(settings: Settings, backend=None):
         resource_url=settings.resource, authorization_servers=[provider.issuer],
         scopes_supported=[READ, WRITE])[0]
     app.routes[:] = [metadata_route if getattr(route, "path", None) == metadata_path else route for route in app.routes]
+    root_metadata_path = "/.well-known/oauth-protected-resource"
+    if metadata_path != root_metadata_path and not any(
+        getattr(route, "path", None) == root_metadata_path for route in app.routes
+    ):
+        app.routes.append(Route(root_metadata_path, endpoint=metadata_route.endpoint, methods=["GET", "OPTIONS"]))
     app.add_middleware(OAuthSecurityMiddleware, provider=provider)
     app.state.oauth_provider = provider
     return app

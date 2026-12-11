@@ -24,13 +24,19 @@ except ImportError:
         file=sys.stderr,
     )
     raise SystemExit(1)
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, ResourceLink, ToolAnnotations
 from pydantic import Field
 
 from lynse import LynseAPI, LynseAPIError, TRANSCRIPTION_OPERATIONS
 from lynse_auth import LocalAuthFlow, auth_status
 
-MCP_VERSION = "0.2.3"
+MCP_VERSION = "0.2.4"
+
+
+class LynseToolError(ToolError, ValueError):
+    """Anticipated tool failure surfaced to MCP clients while remaining ValueError-compatible."""
 
 
 Days = Annotated[int, Field(ge=1, le=3650, description="Number of recent days to query.")]
@@ -153,14 +159,14 @@ def _check_oss_audio(url: str) -> None:
             with session.get(url, headers={"Range": "bytes=0-0"}, stream=True,
                              allow_redirects=False, timeout=(3, 10)) as response:
                 if response.status_code in (404, 410):
-                    raise ValueError(
+                    raise LynseToolError(
                         "The recording is missing from cloud storage. Restore or re-upload "
                         "the original audio; refreshing the download link will not recover it."
                     )
                 if response.status_code not in (200, 206):
-                    raise ValueError("The recording download is unavailable; request a fresh link or try again later.")
+                    raise LynseToolError("The recording download is unavailable; request a fresh link or try again later.")
     except requests.RequestException:
-        raise ValueError("Unable to check the recording download; please try again later.") from None
+        raise LynseToolError("Unable to check the recording download; please try again later.") from None
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 WRITE = ToolAnnotations(
@@ -220,7 +226,7 @@ class LynseMCPTools:
         self._confirmed(confirm, "Resetting the Lynse authorization Key")
         status = self._auth_status()
         if status.get("credential_source") == "environment":
-            raise ValueError(
+            raise LynseToolError(
                 "Lynse credentials come from environment variables. Update "
                 "LYNSE_API_KEY or LYNSE_ACCESS_TOKEN and restart the MCP server."
             )
@@ -252,11 +258,19 @@ class LynseMCPTools:
                     "Lynse needs an authorization Key. Open the secure local setup page; "
                     "the Key will not be sent through the chat or MCP tool arguments."
                 )
-            response = await ctx.elicit_url(
-                message=message,
-                url=url,
-                elicitation_id=flow.elicitation_id,
-            )
+            try:
+                response = await ctx.elicit_url(
+                    message=message,
+                    url=url,
+                    elicitation_id=flow.elicitation_id,
+                )
+            except (MCPError, NotImplementedError, RuntimeError):
+                flow.stop()
+                raise LynseToolError(
+                    "This MCP client does not support browser URL elicitation. "
+                    "Set the LYNSE_API_KEY environment variable (or run `lynse auth login` locally) "
+                    "and retry."
+                ) from None
             if response.action != "accept":
                 flow.stop()
                 return {
@@ -275,6 +289,17 @@ class LynseMCPTools:
 
         if result.configured:
             self._api = None
+            try:
+                session = getattr(ctx, "session", None)
+                notify_complete = getattr(session, "send_elicit_complete", None)
+                if callable(notify_complete):
+                    await notify_complete(
+                        flow.elicitation_id,
+                        related_request_id=getattr(ctx, "request_id", None),
+                    )
+            except Exception:
+                # Best-effort completion notification; credentials are already saved.
+                pass
             return result.to_dict()
         if replacing:
             return {
@@ -291,12 +316,12 @@ class LynseMCPTools:
             return
         result = await self.authorize_lynse(ctx)
         if not result.get("configured"):
-            raise ValueError(str(result.get("message", "Lynse authorization is required.")))
+            raise LynseToolError(str(result.get("message", "Lynse authorization is required.")))
 
     @staticmethod
     def _confirmed(confirm: bool, action: str) -> None:
         if not confirm:
-            raise ValueError(
+            raise LynseToolError(
                 f"{action} changes Lynse data. Obtain user confirmation, then call again "
                 "with confirm=true."
             )
@@ -306,7 +331,7 @@ class LynseMCPTools:
         try:
             return await asyncio.to_thread(operation, *args, **kwargs)
         except LynseAPIError as exc:
-            raise ValueError(exc.message) from exc
+            raise LynseToolError(exc.message) from exc
 
     async def get_current_user(self, ctx: Context) -> dict[str, Any]:
         """Get the current Lynse account profile."""
@@ -402,7 +427,7 @@ class LynseMCPTools:
                     or parsed.username is not None or parsed.password is not None):
                 raise ValueError
         except ValueError:
-            raise ValueError("Lynse did not return a valid HTTPS link for this mark image.") from None
+            raise LynseToolError("Lynse did not return a valid HTTPS link for this mark image.") from None
         resource = ResourceLink(
             type="resource_link",
             name=f"mark-image-{image_id}",
@@ -421,7 +446,7 @@ class LynseMCPTools:
         result = await self._call(self.api.get_audio_file, file_id)
         data = result.get("data") if isinstance(result, dict) else None
         if not isinstance(data, dict) or not data.get("url"):
-            raise ValueError("Lynse did not return an audio file URL for this meeting.")
+            raise LynseToolError("Lynse did not return an audio file URL for this meeting.")
         await asyncio.to_thread(_check_oss_audio, str(data["url"]))
 
         raw_size = data.get("size")

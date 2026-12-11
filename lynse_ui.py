@@ -11,8 +11,11 @@ from uuid import uuid4
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ResourceError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field, StringConstraints
+
+from lynse_mcp import LynseToolError
 
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 APP_URIS = {view: f"ui://lynse/{view}-v1.html" for view in ("meetings", "todos", "confirmation")}
@@ -49,7 +52,7 @@ def media_origins() -> list[str]:
 
 def _data(result: dict[str, Any]) -> Any:
     if result.get("code") not in (None, 0, 200, "0", "200"):
-        raise ValueError("Lynse request failed; please try again later.")
+        raise LynseToolError("Lynse request failed; please try again later.")
     return result.get("data")
 
 
@@ -61,11 +64,11 @@ def _items(result: dict[str, Any]) -> tuple[list[dict[str, Any]], int | None]:
         data = next((data[key] for key in ("records", "list", "rows", "items")
                      if isinstance(data.get(key), list)), None)
         if data is None:
-            raise ValueError("Lynse returned an unexpected list format.")
+            raise LynseToolError("Lynse returned an unexpected list format.")
     if data is None:
         data = []
     if not isinstance(data, list):
-        raise ValueError("Lynse returned an unexpected list format.")
+        raise LynseToolError("Lynse returned an unexpected list format.")
     try:
         count = max(0, int(total)) if total is not None else None
     except (ValueError, TypeError):
@@ -139,7 +142,7 @@ class LynseAppTools:
         if file_id:
             info = _data(await self.tools.get_meeting(ctx, file_id, "info"))
             if not isinstance(info, dict):
-                raise ValueError("Lynse did not return meeting details.")
+                raise LynseToolError("Lynse did not return meeting details.")
             meeting = _meeting({**info, "id": file_id})
             meetings, total, has_next = [meeting], 1, False
         elif keyword:
@@ -165,7 +168,7 @@ class LynseAppTools:
         data = _data(await self.tools.get_meeting(ctx, file_id, content))
         if content == "info":
             if not isinstance(data, dict):
-                raise ValueError("Lynse did not return meeting details.")
+                raise LynseToolError("Lynse did not return meeting details.")
             payload = {"meeting": _meeting({**data, "id": file_id})}
         else:
             payload = {"text": _text_content(data)}
@@ -193,7 +196,7 @@ class LynseAppTools:
         """Present an A/B/C single-choice confirmation. Use stable option IDs and concrete action descriptions. Returns awaiting_user, NOT a choice or authorization. Wait for the user's subsequent message; merely rendering this UI never authorizes a write. Without UI, ask the user to reply with the option ID in chat."""
         ids = [option.id for option in options]
         if len(set(ids)) != len(ids):
-            raise ValueError("Confirmation option IDs must be unique.")
+            raise LynseToolError("Confirmation option IDs must be unique.")
         payload = {"view": "confirmation", "requestId": str(uuid4()), "status": "awaiting_user",
                    "question": question, "description": description,
                    "options": [option.model_dump() for option in options]}
@@ -228,4 +231,4 @@ def read_app_html() -> str:
     try:
         return APP_HTML.read_text(encoding="utf-8")
     except FileNotFoundError:
-        raise ValueError("MCP Apps UI bundle is missing. Run npm ci && npm run build:ui.") from None
+        raise ResourceError("MCP Apps UI bundle is missing. Run npm ci && npm run build:ui.") from None

@@ -511,5 +511,82 @@ class DefaultApiHostTests(unittest.TestCase):
         flow.stop()  # must not hang or raise even though start() was never called
 
 
+class ElicitationFlowTests(unittest.TestCase):
+    def test_authorize_notifies_elicit_complete_on_success(self):
+        notified = []
+
+        class FakeFlow:
+            elicitation_id = "elicit-123"
+            stopped = False
+
+            def start(self):
+                return "http://127.0.0.1:9999/setup"
+
+            def wait(self):
+                class Result:
+                    configured = True
+                    message = "ok"
+
+                    def to_dict(self):
+                        return {"configured": True, "message": "ok"}
+
+                return Result()
+
+            def stop(self):
+                self.stopped = True
+
+        class FakeSession:
+            async def send_elicit_complete(self, elicitation_id, related_request_id=None):
+                notified.append((elicitation_id, related_request_id))
+
+        class FakeContext:
+            request_id = "req-42"
+            session = FakeSession()
+
+            async def elicit_url(self, *, message, url, elicitation_id):
+                class Response:
+                    action = "accept"
+
+                return Response()
+
+        tools = LynseMCPTools(
+            lambda: FakeAPI(),
+            lambda: {"configured": False, "credential_source": None},
+            FakeFlow,
+        )
+        result = asyncio.run(tools.authorize_lynse(FakeContext()))
+        self.assertTrue(result["configured"])
+        self.assertEqual(notified, [("elicit-123", "req-42")])
+
+    def test_authorize_falls_back_cleanly_when_client_lacks_url_elicitation(self):
+        flow_instances = []
+
+        class FakeFlow:
+            elicitation_id = "elicit-456"
+
+            def __init__(self):
+                self.stopped = False
+                flow_instances.append(self)
+
+            def start(self):
+                return "http://127.0.0.1:9999/setup"
+
+            def stop(self):
+                self.stopped = True
+
+        class UnsupportedContext:
+            async def elicit_url(self, *, message, url, elicitation_id):
+                raise RuntimeError("Client does not support URL elicitation")
+
+        tools = LynseMCPTools(
+            lambda: FakeAPI(),
+            lambda: {"configured": False, "credential_source": None},
+            FakeFlow,
+        )
+        with self.assertRaisesRegex(ValueError, "LYNSE_API_KEY"):
+            asyncio.run(tools.authorize_lynse(UnsupportedContext()))
+        self.assertTrue(flow_instances[0].stopped)
+
+
 if __name__ == "__main__":
     unittest.main()

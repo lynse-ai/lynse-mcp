@@ -8,7 +8,7 @@
   "source": "lynse",
   "type": "mcp",
   "auth_mode": "server-side",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "minWorkbuddyVersion": "4.24.0",
   "examples_zh": [
     "找出上周产品评审会议的总结和待办",

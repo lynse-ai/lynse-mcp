@@ -85,8 +85,8 @@ class AccountOAuthTests(unittest.TestCase):
         self.settings = replace(self.settings, workbuddy_review=review)
         self.open_app()
 
-    def review_grant(self, scopes='lynse:read lynse:write'):
-        flow = self.start(self.register(scopes, redirect=REVIEW_REDIRECT), scopes=scopes)
+    def review_grant(self, scopes='lynse:read lynse:write', redirect=REVIEW_REDIRECT):
+        flow = self.start(self.register(scopes, redirect=redirect), scopes=scopes)
         login = self.action(flow, 'phone-login', phone=REVIEW_PHONE, code=REVIEW_CODE)
         self.assertEqual(login.json(), {'user': {'name': REVIEW_NAME}}, login.text)
         response = self.action(flow, 'consent', decision='allow')
@@ -98,7 +98,8 @@ class AccountOAuthTests(unittest.TestCase):
         self.configure_review(WorkBuddyReview(REVIEW_PHONE, REVIEW_CODE, time.time() + 3600))
         with patch.object(self.backend, 'current_user', side_effect=AssertionError('review must stay local')), \
                 patch('lynse_remote.AccountLynseAPI', side_effect=AssertionError('review must stay local')):
-            token = self.exchange(self.review_grant()).json()['access_token']
+            flow = self.review_grant(redirect='workbuddy://workbuddy/mcp/connector%3Alynse/oauth/callback')
+            token = self.exchange(flow).json()['access_token']
             session = self.initialize(token)
 
             def tool(name, arguments=None, token=token, session=session):
@@ -138,6 +139,8 @@ class AccountOAuthTests(unittest.TestCase):
         creds = {'phone': REVIEW_PHONE, 'code': REVIEW_CODE}
         outside = self.start(self.register(redirect='https://workbuddy.cn.other.test/callback'))
         self.assertEqual(self.action(outside, 'phone-login', **creds).status_code, 400)
+        other_connector = self.start(self.register(redirect='workbuddy://workbuddy/mcp/connector%3Aother/oauth/callback'))
+        self.assertEqual(self.action(other_connector, 'phone-login', **creds).status_code, 400)
         console = self.web.get(API_PATH + '/authorizations').json()
         response = self.web.post(API_PATH + '/phone-login', json=creds,
                                  headers={'Origin': WEB, 'X-MCP-CSRF': console['csrf']})
@@ -900,6 +903,40 @@ class AccountOAuthTests(unittest.TestCase):
             self.assertIn('已吊销', refreshed.text)
             self.assertIn('删除', refreshed.text)
         self.assertIsNone(asyncio.run(self.app.state.oauth_provider.verify_token(token)))
+
+    def test_modern_2026_stateless_protocol_and_canonical_issuer(self):
+        self.assertFalse(self.app.state.oauth_provider.issuer.endswith('/'))
+        discovery = self.client.get('/.well-known/oauth-authorization-server').json()
+        self.assertEqual(discovery['issuer'], 'https://mcp.lynse.cn')
+        root_prm = self.client.get('/.well-known/oauth-protected-resource')
+        self.assertEqual(root_prm.status_code, 200)
+        self.assertEqual(root_prm.json()['resource'], RESOURCE)
+        self.assertEqual(root_prm.json()['authorization_servers'], ['https://mcp.lynse.cn'])
+
+        flow = self.grant()
+        token = self.exchange(flow).json()['access_token']
+        headers = {
+            'Authorization': 'Bearer ' + token,
+            'Accept': 'application/json, text/event-stream',
+            'MCP-Protocol-Version': '2026-07-28',
+        }
+        meta = {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {},
+        }
+        discover = self.client.post('/mcp', headers=headers | {'Mcp-Method': 'server/discover'}, json={
+            'jsonrpc': '2.0', 'id': 1, 'method': 'server/discover', 'params': {'_meta': meta},
+        })
+        self.assertEqual(discover.status_code, 200, discover.text)
+        self.assertNotIn('Mcp-Session-Id', discover.headers)
+        self.assertIn('2026-07-28', discover.json()['result']['supportedVersions'])
+
+        listed = self.client.post('/mcp', headers=headers | {'Mcp-Method': 'tools/list'}, json={
+            'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {'_meta': meta},
+        })
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertNotIn('Mcp-Session-Id', listed.headers)
+        self.assertTrue(any(t['name'] == 'list_meetings' for t in listed.json()['result']['tools']))
 
 
 if __name__ == '__main__':

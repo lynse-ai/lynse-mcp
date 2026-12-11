@@ -39,11 +39,11 @@ else:
 os.chmod(str(p), 0o600)
 PY
 "${compose[@]}" build --pull=false
-docker run --rm --read-only --tmpfs /tmp:rw,size=32m --cap-drop ALL \
+docker run --rm --read-only --tmpfs /tmp:rw,size=64m --cap-drop ALL \
     --security-opt no-new-privileges --memory 512m \
     -v "$release:/workspace:ro" -w /workspace \
-    --entrypoint /opt/venv/bin/python "$LYNSE_MCP_IMAGE" \
-    -m unittest discover -s tests -q
+    --entrypoint /bin/sh "$LYNSE_MCP_IMAGE" -c \
+    'PIP_CACHE_DIR=/tmp/pip-cache pip install -q --index-url https://mirrors.aliyun.com/pypi/simple --target /tmp/test-deps "httpx>=0.28.1,<1" && PYTHONPATH=/tmp/test-deps python -m unittest discover -s tests -q'
 rollback_service() {
     status=$?
     trap - ERR

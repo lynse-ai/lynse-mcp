@@ -17,6 +17,7 @@ REVIEW_SUBJECT = "review:workbuddy"
 REVIEW_NAME = "灵光记审核账号"
 CALLBACK_DOMAINS = (".workbuddy.cn", ".workbuddy.ai", ".codebuddy.cn")
 CALLBACK_HOSTS = {"copilot.tencent.com", "staging-codebuddy.tencent.com"}
+WORKBUDDY_DESKTOP_CALLBACK = "workbuddy://workbuddy/mcp/connector%3Alynse/oauth/callback"
 
 
 @dataclass(frozen=True)
@@ -50,9 +51,13 @@ class WorkBuddyReview:
         return hmac.new(key.encode(), b"workbuddy-review:" + record, hashlib.sha256).hexdigest()
 
     def permits(self, redirect_uri):
+        if self.expires <= time.time():
+            return False
+        if redirect_uri == WORKBUDDY_DESKTOP_CALLBACK:
+            return True
         uri = urlsplit(redirect_uri)
         host = uri.hostname or ""
-        return (self.expires > time.time() and uri.scheme == "https"
+        return (uri.scheme == "https"
                 and uri.port in (None, 443) and not (uri.username or uri.password)
                 and (host in CALLBACK_HOSTS or host.endswith(CALLBACK_DOMAINS)))
 
