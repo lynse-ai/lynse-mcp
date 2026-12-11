@@ -26,7 +26,7 @@ WEB = 'https://www.lynse.cn'
 REVIEW_REDIRECT = 'https://review.eu.workbuddy.cn/oauth/callback'
 # Synthetic inputs for the in-process server only.
 REVIEW_PHONE = '13900000039'
-REVIEW_CODE = '638402'
+REVIEW_CODE = '6384'
 logging.disable(logging.INFO)
 
 

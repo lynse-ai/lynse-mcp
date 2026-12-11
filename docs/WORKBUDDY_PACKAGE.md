@@ -44,7 +44,7 @@ ZIP 结构与大小已在本地验证，真实 WorkBuddy 安装授权与平台�
 
 ## 审核账号
 
-在国内 MCP 服务的私密环境配置中同时设置 `LYNSE_WORKBUDDY_REVIEW_PHONE`、`LYNSE_WORKBUDDY_REVIEW_CODE` 和 `LYNSE_WORKBUDDY_REVIEW_EXPIRES_AT`。手机号需符合授权页的大陆手机号格式，审核码用随机六位数字，截止时间用含时区的 ISO 8601 时间。
+在国内 MCP 服务的私密环境配置中同时设置 `LYNSE_WORKBUDDY_REVIEW_PHONE`、`LYNSE_WORKBUDDY_REVIEW_CODE` 和 `LYNSE_WORKBUDDY_REVIEW_EXPIRES_AT`。手机号需符合授权页的大陆手机号格式，审核码为四位或六位数字，截止时间用含时区的 ISO 8601 时间。
 
 审核员在 WorkBuddy 点击连接后，在原授权页填入手机号和审核码，勾选协议后直接登录并允许授权。每次授权得到独立的演示数据，可以搜索「产品评审」、查看总结和转写、列出待办、创建文件夹和移动演示会议。该身份仅适用于回调到 WorkBuddy 官方 HTTPS 域名的 MCP OAuth 授权。
 

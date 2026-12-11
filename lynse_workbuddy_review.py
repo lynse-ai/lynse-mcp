@@ -26,8 +26,8 @@ class WorkBuddyReview:
     expires: float
 
     def __post_init__(self):
-        if not re.fullmatch(r"1[3-9][0-9]{9}", self.phone) or not re.fullmatch(r"[0-9]{6}", self.code):
-            raise ValueError("WorkBuddy review requires an 11-digit mainland mobile identifier and a 6-digit code")
+        if not re.fullmatch(r"1[3-9][0-9]{9}", self.phone) or not re.fullmatch(r"(?:[0-9]{4}|[0-9]{6})", self.code):
+            raise ValueError("WorkBuddy review requires an 11-digit mainland mobile identifier and a 4- or 6-digit code")
 
     @classmethod
     def from_env(cls):

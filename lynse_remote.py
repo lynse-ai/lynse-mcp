@@ -540,7 +540,7 @@ class WebsiteBridge:
         if self.store.rate_limit("workbuddy-review:" + self.provider.review_generation, 8, 900):
             return JSONResponse({"error": "操作过于频繁，请稍后重试。"}, status_code=429)
         code = body.get("code")
-        if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) or not secrets.compare_digest(code, review.code):
+        if not isinstance(code, str) or not re.fullmatch(r"(?:[0-9]{4}|[0-9]{6})", code) or not secrets.compare_digest(code, review.code):
             raise AccountError("手机号或验证码错误。")
         with self.store.transaction() as db:
             latest = self.store.read(db, "pending", key)
