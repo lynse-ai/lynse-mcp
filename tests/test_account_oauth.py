@@ -19,9 +19,14 @@ from lynse import LynseAPIError
 from lynse_remote import API_PATH, READ, WRITE, Settings, create_app
 from lynse_oauth_store import fingerprint
 from lynse_test_client import TestOAuthClient
+from lynse_workbuddy_review import REVIEW_NAME, WorkBuddyReview
 
 RESOURCE = 'https://mcp.lynse.cn/mcp'
 WEB = 'https://www.lynse.cn'
+REVIEW_REDIRECT = 'https://review.eu.workbuddy.cn/oauth/callback'
+# Synthetic inputs for the in-process server only.
+REVIEW_PHONE = '13900000039'
+REVIEW_CODE = '638402'
 logging.disable(logging.INFO)
 
 
@@ -59,15 +64,125 @@ class AccountOAuthTests(unittest.TestCase):
         self.settings = Settings(RESOURCE, WEB, 'https://api.lynse.cn', self.key, str(self.db),
                                  WEB + '/platform/oauth/wechat', test_ui=True)
         self.backend = FakeBackend()
+        self.open_app()
+
+    def open_app(self):
         self.app = create_app(self.settings, self.backend)
         self.client = TestClient(self.app, base_url='https://mcp.lynse.cn')
         self.client.__enter__()
         self.web = TestClient(self.app, base_url=WEB)
 
     def tearDown(self):
+        self.close_app()
+        self.temp.cleanup()
+
+    def close_app(self):
         self.web.close()
         self.client.__exit__(None, None, None)
-        self.temp.cleanup()
+
+    def configure_review(self, review):
+        self.close_app()
+        self.settings = replace(self.settings, workbuddy_review=review)
+        self.open_app()
+
+    def review_grant(self, scopes='lynse:read lynse:write'):
+        flow = self.start(self.register(scopes, redirect=REVIEW_REDIRECT), scopes=scopes)
+        login = self.action(flow, 'phone-login', phone=REVIEW_PHONE, code=REVIEW_CODE)
+        self.assertEqual(login.json(), {'user': {'name': REVIEW_NAME}}, login.text)
+        response = self.action(flow, 'consent', decision='allow')
+        self.assertEqual(response.status_code, 200, response.text)
+        flow['code'] = parse_qs(urlsplit(response.json()['redirect_uri']).query)['code'][0]
+        return flow
+
+    def test_workbuddy_review_can_read_and_write_only_its_own_fixtures_without_sms(self):
+        self.configure_review(WorkBuddyReview(REVIEW_PHONE, REVIEW_CODE, time.time() + 3600))
+        with patch.object(self.backend, 'current_user', side_effect=AssertionError('review must stay local')), \
+                patch('lynse_remote.AccountLynseAPI', side_effect=AssertionError('review must stay local')):
+            token = self.exchange(self.review_grant()).json()['access_token']
+            session = self.initialize(token)
+
+            def tool(name, arguments=None, token=token, session=session):
+                response = self.rpc(token, 'tools/call', {'name': name, 'arguments': arguments or {}}, session)
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()['result']
+
+            meetings = tool('search_meetings', {'keyword': '产品'})['structuredContent']['data']
+            meeting = meetings[0]['id']
+            self.assertIn('验收清单', tool('get_meeting', {'file_id': meeting})['structuredContent']['data'])
+            self.assertIn('陈晨', tool('get_meeting', {'file_id': meeting, 'content': 'transcript'})['structuredContent']['data'])
+            self.assertTrue(tool('get_meeting', {'file_id': 'outside-review'})['isError'])
+            self.assertTrue(tool('create_folder', {'name': '审核测试', 'confirm': False})['isError'])
+            folder = tool('create_folder', {'name': '审核测试', 'confirm': True})['structuredContent']['data']['id']
+            tool('move_meetings', {'file_ids': [meeting], 'new_folder_id': folder, 'confirm': True})
+            self.assertEqual(tool('get_meeting', {'file_id': meeting, 'content': 'info'})
+                             ['structuredContent']['data']['folderName'], '审核测试')
+            plan = tool('plan_meeting_organization')['structuredContent']
+            self.assertEqual(plan['totals']['to_move'], 2)
+            self.assertEqual(tool('list_folders')['structuredContent']['data'][0]['id'], folder)
+            applied = tool('apply_meeting_organization', {'confirm': True})['structuredContent']
+            self.assertEqual(applied['results']['moves_succeeded'], 2)
+            other = self.exchange(self.review_grant(scopes='lynse:read')).json()['access_token']
+            other_session = self.initialize(other)
+            self.assertEqual(tool('list_folders', token=other, session=other_session)['structuredContent']['data'], [])
+            self.assertTrue(tool('create_folder', {'name': '只读', 'confirm': True}, other, other_session)['isError'])
+            self.assertEqual(self.backend.calls, [])
+
+        ordinary = self.start(self.register(redirect=REVIEW_REDIRECT))
+        self.assertIsNone(self.web.get(API_PATH + '/context', params={'ticket': ordinary['ticket']}).json()['user'])
+        self.assertEqual(self.action(ordinary, 'sms', phone='13900000001').status_code, 200)
+        self.assertEqual(self.action(ordinary, 'phone-login', phone='13900000001', code='123456').status_code, 200)
+        self.assertEqual(self.backend.calls, [('sms', '13900000001'), ('login', '13900000001', '123456')])
+
+    def test_workbuddy_review_rejects_other_callbacks_and_ticketless_login(self):
+        self.configure_review(WorkBuddyReview(REVIEW_PHONE, REVIEW_CODE, time.time() + 3600))
+        creds = {'phone': REVIEW_PHONE, 'code': REVIEW_CODE}
+        outside = self.start(self.register(redirect='https://workbuddy.cn.other.test/callback'))
+        self.assertEqual(self.action(outside, 'phone-login', **creds).status_code, 400)
+        console = self.web.get(API_PATH + '/authorizations').json()
+        response = self.web.post(API_PATH + '/phone-login', json=creds,
+                                 headers={'Origin': WEB, 'X-MCP-CSRF': console['csrf']})
+        self.assertEqual(response.status_code, 400)
+        review = self.start(self.register(redirect=REVIEW_REDIRECT))
+        self.assertEqual(self.action(review, 'sms', phone=REVIEW_PHONE).status_code, 400)
+        self.assertEqual(self.action(review, 'phone-login', phone=REVIEW_PHONE, code='111111').status_code, 400)
+        self.assertEqual(self.action(review, 'consent', decision='allow').status_code, 400)
+        self.assertEqual(self.backend.calls, [])
+
+    def test_workbuddy_review_throttles_guesses_across_tickets(self):
+        self.configure_review(WorkBuddyReview(REVIEW_PHONE, REVIEW_CODE, time.time() + 3600))
+        client = self.register(redirect=REVIEW_REDIRECT)
+        first = self.start(client)
+        for _ in range(8):
+            self.assertEqual(self.action(first, 'phone-login', phone=REVIEW_PHONE, code='111111').status_code, 400)
+        second = self.start(client)
+        self.assertEqual(self.action(second, 'phone-login', phone=REVIEW_PHONE, code=REVIEW_CODE).status_code, 429)
+        self.assertEqual(self.action(second, 'phone-login', phone='13900000001', code='123456').status_code, 200)
+
+    def test_disabling_review_rejects_existing_access_refresh_and_code_replay(self):
+        settings = WorkBuddyReview(REVIEW_PHONE, REVIEW_CODE, time.time() + 3600)
+        self.configure_review(settings)
+        flow = self.review_grant()
+        tokens = self.exchange(flow).json()
+        self.assertIn('access_token', tokens)
+        self.configure_review(None)
+        self.configure_review(settings)
+        self.assertEqual(self.rpc(tokens['access_token'], 'tools/list').status_code, 401)
+        self.assertEqual(self.exchange(flow).json()['error'], 'invalid_grant')
+        refresh = self.client.post('/token', data={'client_id': flow['client']['client_id'],
+            'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'], 'resource': RESOURCE})
+        self.assertEqual(refresh.json()['error'], 'invalid_grant')
+
+    def test_review_expiry_caps_grant_and_access_token(self):
+        expires = time.time() + 120
+        self.configure_review(WorkBuddyReview(REVIEW_PHONE, REVIEW_CODE, expires))
+        flow = self.review_grant()
+        tokens = self.exchange(flow).json()
+        self.assertGreater(tokens['expires_in'], 0)
+        self.assertLessEqual(tokens['expires_in'], 120)
+        provider = self.app.state.oauth_provider
+        grant_id = tokens['refresh_token'].split('.')[0]
+        self.assertEqual(provider.store.get('grant', grant_id)['expires'], expires)
+        self.assertNotIn('upstream_token', provider.store.get('grant', grant_id))
 
     def register(self, scopes='lynse:read', redirect='http://127.0.0.1:9876/callback'):
         r = self.client.post('/register', json={

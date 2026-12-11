@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 import re
 import secrets
@@ -31,6 +31,7 @@ from lynse import LynseAPIError
 from lynse_account import AccountBackend, AccountError, AccountLynseAPI
 from lynse_mcp import LynseMCPTools, create_server
 from lynse_oauth_store import OAuthStore, fingerprint
+from lynse_workbuddy_review import REVIEW_NAME, REVIEW_SUBJECT, WorkBuddyReview, WorkBuddyReviewAPI, review_dataset
 
 READ = "lynse:read"
 WRITE = "lynse:write"
@@ -61,6 +62,7 @@ class Settings:
     test_ui: bool = False
     grant_days: int = 90
     refresh_idle_days: int = 30
+    workbuddy_review: WorkBuddyReview | None = field(default=None, repr=False)
 
     def __post_init__(self):
         secure_origin(self.resource)
@@ -89,6 +91,7 @@ class Settings:
             test_ui=os.environ.get("LYNSE_MCP_TEST_UI", "0") == "1",
             grant_days=int(os.environ.get("LYNSE_MCP_GRANT_DAYS", "90")),
             refresh_idle_days=int(os.environ.get("LYNSE_MCP_REFRESH_IDLE_DAYS", "30")),
+            workbuddy_review=WorkBuddyReview.from_env(),
         )
 
 
@@ -117,6 +120,31 @@ class AccountOAuthProvider:
         self.settings, self.store, self.backend = settings, store, backend
         # Match the SDK's AnyHttpUrl canonical representation in both discovery documents.
         self.issuer = secure_origin(settings.resource) + "/"
+        self.review = settings.workbuddy_review
+        self.review_generation = self._load_review_generation()
+
+    def _load_review_generation(self):
+        with self.store.transaction() as db:
+            if not self.review or self.review.expires <= time.time():
+                self.store.delete(db, "review-config", REVIEW_SUBJECT)
+                return None
+            configuration = self.review.generation(self.settings.encryption_key)
+            record = self.store.read(db, "review-config", REVIEW_SUBJECT)
+            if not record or record["configuration"] != configuration:
+                record = {"configuration": configuration, "generation": secrets.token_urlsafe(32)}
+                self.store.write(db, "review-config", REVIEW_SUBJECT, record, self.review.expires)
+            return record["generation"]
+
+    def review_active(self, generation):
+        if not generation or generation != self.review_generation or self.review.expires <= time.time():
+            return False
+        record = self.store.get("review-config", REVIEW_SUBJECT)
+        return record is not None and record["generation"] == generation
+
+    def grant_active(self, grant):
+        if not grant or grant.get("idle_expires", grant["expires"]) <= time.time():
+            return False
+        return "review_generation" not in grant or self.review_active(grant["review_generation"])
 
     async def get_client(self, client_id: str):
         value = self.store.get("client", client_id)
@@ -164,12 +192,12 @@ class AccountOAuthProvider:
 
     def _issue(self, db, client_id, grant_id, scopes):
         grant = self.store.read(db, "grant", grant_id)
-        if not grant or not set(scopes).issubset(grant["scopes"]):
+        if not self.grant_active(grant) or not set(scopes).issubset(grant["scopes"]):
             raise TokenError("invalid_grant", "Authorization expired; sign in again")
         moment = time.time()
         # Refresh tokens slide a fresh idle window on every use, capped by the grant's absolute expiry.
         idle = min(moment + self.settings.refresh_idle_days * 86400, grant["expires"])
-        if idle <= moment or grant.get("idle_expires", grant["expires"]) <= moment:
+        if idle <= moment:
             raise TokenError("invalid_grant", "Authorization expired")
         access, refresh = secrets.token_urlsafe(32), f"{grant_id}.{secrets.token_urlsafe(48)}"
         lifetime = min(900, int(grant["expires"] - moment))
@@ -201,7 +229,7 @@ class AccountOAuthProvider:
                 # discard the credentials it just stored. No new token is minted,
                 # the window is bounded by the code's original 120s lifetime, and
                 # a revoked or expired grant still fails closed.
-                if not self.store.read(db, "grant", value["grant_id"]):
+                if not self.grant_active(self.store.read(db, "grant", value["grant_id"])):
                     raise TokenError("invalid_grant", "Authorization expired; sign in again")
                 return OAuthToken.model_validate(replay)
             token = self._issue(db, client.client_id, value["grant_id"], value["scopes"])
@@ -252,7 +280,7 @@ class AccountOAuthProvider:
                 self._check_refresh_replay(db, token)
                 raise TokenError("invalid_grant", "Refresh token already used or expired")
             grant = self.store.read(db, "grant", value["grant_id"])
-            if not grant or grant.get("idle_expires", grant["expires"]) <= time.time():
+            if not self.grant_active(grant):
                 raise TokenError("invalid_grant", "Authorization expired; sign in again")
             self.store.delete(db, "refresh", key)
             self._mark_consumed(db, value["grant_id"], key, grant["expires"])
@@ -261,7 +289,7 @@ class AccountOAuthProvider:
     async def verify_token(self, token: str):
         value = self.store.get("access", fingerprint(token))
         grant = self.store.get("grant", value["grant_id"]) if value else None
-        if not value or not grant or grant.get("idle_expires", grant["expires"]) <= time.time():
+        if not value or not self.grant_active(grant):
             return None
         return AccessToken(token=token, client_id=value["client_id"], scopes=value["scopes"],
                            expires_at=value["expires_at"], resource=self.settings.resource,
@@ -289,6 +317,7 @@ class AccountOAuthProvider:
         # refresh path both require it, so lingering token rows turn inert.
         self.store.delete(db, "grant", grant_id)
         self.store.delete(db, "consumed", grant_id)
+        self.store.delete(db, "review-data", grant_id)
 
     def _index_grant(self, db, subject: str, grant_id: str, retention: float):
         key = fingerprint(subject)
@@ -319,7 +348,7 @@ class AccountOAuthProvider:
         if not access or not access.subject or READ not in access.scopes:
             raise ValueError("Connect through the website OAuth flow first")
         grant = self.store.get("grant", (access.claims or {}).get("grant_id", ""))
-        if not grant or grant["subject"] != access.subject:
+        if not self.grant_active(grant) or grant["subject"] != access.subject:
             raise ValueError("Authorization expired or revoked; reconnect")
         if grant.get("upstream_expires", grant["expires"]) <= time.time():
             raise ValueError("Lynse login expired; sign in again on the website to refresh this connection")
@@ -333,6 +362,8 @@ class AccountTools(LynseMCPTools):
     @property
     def api(self):
         access, grant = self.provider.principal()
+        if "review_generation" in grant:
+            return WorkBuddyReviewAPI(self.provider.store, access.claims["grant_id"], grant["expires"])
         return AccountLynseAPI(self.provider.settings.api_origin, grant["upstream_token"], access.subject)
 
     def get_auth_status(self):
@@ -399,7 +430,7 @@ class WebsiteBridge:
                     pending["browser"] = browser_key
                     self.store.write(db, "pending", key, pending, pending["expires"])
             if action == "context" and request.method == "GET":
-                session = self.store.get("browser", browser_key)
+                session = self._ticket_session(pending, browser_key)
                 response = JSONResponse({"client_name": pending["client_name"], "scopes": pending["params"]["scopes"],
                                          "csrf": pending["csrf"], "user": {"name": session["name"]} if session else None,
                                          "wechat_enabled": bool(self.settings.wechat_callback)})
@@ -408,26 +439,42 @@ class WebsiteBridge:
                 return response
             if request.method != "POST":
                 return JSONResponse({"error": "Method not allowed"}, status_code=405)
+            if self._uses_review_phone(action, body):
+                return self._review_login(action, body, browser_key, key, pending)
             peer = request.client.host if request.client else "unknown"
             if self.store.rate_limit("website:" + peer + ":" + action, 20, 600):
                 return JSONResponse({"error": "操作过于频繁，请稍后重试。"}, status_code=429)
             if action in self.LOGIN_ACTIONS:
+                if "review_generation" in pending:
+                    if action != "logout":
+                        raise AccountError("请先切换账号再登录。")
+                    with self.store.transaction() as db:
+                        latest = self.store.read(db, "pending", key)
+                        if latest and latest["browser"] == browser_key:
+                            latest.pop("review_generation", None)
+                            self.store.write(db, "pending", key, latest, latest["expires"])
+                    return JSONResponse({"ok": True})
                 return await self._login_action(action, body, browser_key, key)
             if action == "consent":
                 decision = body.get("decision")
                 if decision not in {"allow", "deny"}:
                     raise AccountError("请选择允许或拒绝授权。")
-                session = self.store.get("browser", browser_key)
+                review_generation = pending.get("review_generation")
+                session = self._ticket_session(pending, browser_key)
                 if decision == "allow":
                     if not session:
                         raise AccountError("请先登录你的 Lynse 账号。")
-                    user = await asyncio.to_thread(self.backend.current_user, session["upstream_token"])
-                    if str(user["id"]) != session["subject"]:
-                        raise AccountError("账号身份已变化，请重新登录。")
+                    if review_generation is None:
+                        user = await asyncio.to_thread(self.backend.current_user, session["upstream_token"])
+                        if str(user["id"]) != session["subject"]:
+                            raise AccountError("账号身份已变化，请重新登录。")
                 with self.store.transaction() as db:
                     pending = self.store.read(db, "pending", key)
                     if not pending or pending["browser"] != browser_key:
                         raise AccountError("授权请求已经处理，请重新连接。")
+                    if decision == "allow" and (pending.get("review_generation") != review_generation
+                                                or (review_generation and not self.provider.review_active(review_generation))):
+                        raise AccountError("账号身份已变化，请重新登录。")
                     self.store.delete(db, "pending", key)
                     params = pending["params"]
                     redirect_args = {"state": params.get("state"), "iss": self.provider.issuer}
@@ -440,9 +487,15 @@ class WebsiteBridge:
                         # session's short lifetime and is refreshed by website logins.
                         now = time.time()
                         expires = now + self.provider.settings.grant_days * 86400
-                        grant = {"subject": session["subject"], "upstream_token": session["upstream_token"],
-                                 "upstream_expires": session["expires"], "scopes": params["scopes"],
-                                 "expires": expires, "idle_expires": now + self.provider.settings.refresh_idle_days * 86400}
+                        grant = {"subject": session["subject"], "scopes": params["scopes"], "expires": expires,
+                                 "idle_expires": now + self.provider.settings.refresh_idle_days * 86400}
+                        if review_generation:
+                            expires = min(expires, self.provider.review.expires)
+                            grant.update(review_generation=review_generation, expires=expires,
+                                         idle_expires=min(grant["idle_expires"], expires))
+                            self.store.write(db, "review-data", grant_id, review_dataset(now), expires)
+                        else:
+                            grant.update(upstream_token=session["upstream_token"], upstream_expires=session["expires"])
                         self.store.write(db, "grant", grant_id, grant, expires)
                         self.store.write(db, "authorization", grant_id, {
                             "subject": session["subject"], "client_id": pending["client_id"],
@@ -467,9 +520,41 @@ class WebsiteBridge:
             message = str(exc) if isinstance(exc, AccountError) else "授权请求无效，请重新连接。"
             return JSONResponse({"error": message}, status_code=400)
 
+    def _ticket_session(self, pending, browser_key):
+        if "review_generation" not in pending:
+            return self.store.get("browser", browser_key)
+        if self.provider.review_active(pending["review_generation"]):
+            return {"subject": REVIEW_SUBJECT, "name": REVIEW_NAME}
+        return None
+
+    def _uses_review_phone(self, action, body):
+        review = self.provider.review
+        return action in {"sms", "phone-login"} and review is not None and body.get("phone") == review.phone
+
+    def _review_login(self, action, body, browser_key, key, pending):
+        review = self.provider.review
+        if action == "sms":
+            raise AccountError("验证码发送失败，请核对手机号。")
+        if not self.provider.review_active(self.provider.review_generation) or not review.permits(pending["params"]["redirect_uri"]):
+            raise AccountError("手机号或验证码错误。")
+        if self.store.rate_limit("workbuddy-review:" + self.provider.review_generation, 8, 900):
+            return JSONResponse({"error": "操作过于频繁，请稍后重试。"}, status_code=429)
+        code = body.get("code")
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) or not secrets.compare_digest(code, review.code):
+            raise AccountError("手机号或验证码错误。")
+        with self.store.transaction() as db:
+            latest = self.store.read(db, "pending", key)
+            if not latest or latest["browser"] != browser_key:
+                raise AccountError("授权请求已经处理，请重新连接。")
+            latest["review_generation"] = self.provider.review_generation
+            self.store.write(db, "pending", key, latest, latest["expires"])
+        return JSONResponse({"user": {"name": REVIEW_NAME}})
+
     async def _login_action(self, action, body, browser_key, ticket_key):
         """Shared login/logout/wechat handling for ticket and console flows."""
         if action in {"sms", "phone-login"}:
+            if self._uses_review_phone(action, body):
+                raise AccountError("手机号或验证码错误。")
             phone = body.get("phone", "")
             if not isinstance(phone, str) or not re.fullmatch(r"1[3-9]\d{9}", phone):
                 raise AccountError("请输入有效的中国大陆手机号。")
@@ -591,7 +676,8 @@ class WebsiteBridge:
         with self.store.transaction() as db:
             for grant_id in self.store.read(db, "user-grants", fingerprint(session["subject"])) or []:
                 grant = self.store.read(db, "grant", grant_id)
-                if grant and grant["expires"] > now and grant.get("upstream_token") != session["upstream_token"]:
+                if (grant and "review_generation" not in grant and grant["expires"] > now
+                        and grant.get("upstream_token") != session["upstream_token"]):
                     grant["upstream_token"] = session["upstream_token"]
                     grant["upstream_expires"] = session["expires"]
                     self.store.write(db, "grant", grant_id, grant, grant["expires"])

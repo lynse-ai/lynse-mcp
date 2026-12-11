@@ -18,6 +18,7 @@ CODE_FILES = (
     "lynse_mcp.py",
     "lynse_account.py",
     "lynse_oauth_store.py",
+    "lynse_workbuddy_review.py",
     "lynse_auth.py",
     "lynse_ui.py",
 )
@@ -25,7 +26,7 @@ ASSET_FILES = ("web/dist/lynse-app.html",)
 DEPLOY_FILES = ("Dockerfile", "compose.yml",
                 "requirements.txt", "requirements-mcp.txt", "requirements-remote.txt")
 DOC_FILES = ("docs/BACKEND_MCP_REFRESH_PLAN.md", "docs/authorization-records-api.md",
-             "docs/ACCOUNT_OAUTH.md")
+             "docs/ACCOUNT_OAUTH.md", "docs/WORKBUDDY_PACKAGE.md")
 
 README_TEMPLATE = """# Lynse MCP 长期账号授权服务（独立部署包）
 
@@ -38,6 +39,7 @@ lynse_remote.py        # HTTP 服务：OAuth 提供方、官网登录桥接、�
 lynse_mcp.py           # MCP 工具与资源服务（被远程应用挂载）
 lynse_account.py       # Lynse 账号后端适配（登录、身份、业务调用）
 lynse_oauth_store.py   # 加密 SQLite 存储（grant/token/授权记录）
+lynse_workbuddy_review.py # WorkBuddy 审核身份与演示数据
 lynse_auth.py          # 本地 Key 认证流程（本地 stdio 模式复用，远程包内保留）
 lynse_ui.py            # MCP Apps UI 资源宿主
 web/dist/lynse-app.html
@@ -68,6 +70,7 @@ docker compose up -d --build
 | `LYNSE_MCP_REDIRECT_SCHEMES` | 允许的自定义回调 scheme，默认 `workbuddy,cursor,vscode` |
 | `LYNSE_WECHAT_CALLBACK_URL` / `LYNSE_WECHAT_AUTH_TYPE` | 微信扫码回调与类型，未配置则官网不展示微信入口 |
 | `LYNSE_MCP_TEST_UI` | `1` 时开放 `/platform/oauth/test/authorizations` 自测管理页，生产必须 `0` |
+| `LYNSE_WORKBUDDY_REVIEW_PHONE` / `LYNSE_WORKBUDDY_REVIEW_CODE` / `LYNSE_WORKBUDDY_REVIEW_EXPIRES_AT` | 可选的审核账号凭据与截止时间，见 `docs/WORKBUDDY_PACKAGE.md` |
 
 ## 与后端统一的关系
 
@@ -90,6 +93,9 @@ LYNSE_MCP_REDIRECT_SCHEMES=workbuddy,cursor,vscode
 LYNSE_WECHAT_CALLBACK_URL=
 LYNSE_WECHAT_AUTH_TYPE=WECHAT_JUMP
 LYNSE_MCP_TEST_UI=0
+LYNSE_WORKBUDDY_REVIEW_PHONE=
+LYNSE_WORKBUDDY_REVIEW_CODE=
+LYNSE_WORKBUDDY_REVIEW_EXPIRES_AT=
 """
 
 

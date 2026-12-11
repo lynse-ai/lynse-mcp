@@ -8,6 +8,7 @@
 !lynse_remote.py
 !lynse_account.py
 !lynse_oauth_store.py
+!lynse_workbuddy_review.py
 !lynse_test_client.py
 !lynse_ui.py
 !web/

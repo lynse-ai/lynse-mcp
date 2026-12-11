@@ -28,7 +28,7 @@ TAT() { python3 scripts/tat_cli.py --cli "$CLI" "$@"; }
 #    scripts/ and repo-relative paths; they stay out of the image test gate.
 STAGE=$(mktemp -d /tmp/lynse-ai-release.XXXXXX)
 trap 'rm -rf "$STAGE"' EXIT
-cp lynse_mcp.py lynse_auth.py lynse_remote.py lynse_account.py lynse_oauth_store.py \
+cp lynse_mcp.py lynse_auth.py lynse_remote.py lynse_account.py lynse_oauth_store.py lynse_workbuddy_review.py \
    lynse_ui.py lynse_test_client.py requirements.txt requirements-mcp.txt \
    requirements-remote.txt requirements-dev.txt Dockerfile "$STAGE/"
 cp -R deploy "$STAGE/deploy"
