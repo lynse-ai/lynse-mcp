@@ -17,7 +17,7 @@
 
 WorkBuddy 的 `/api/auth/workbuddy/callback` 用于 Lynse 绑定 WorkBuddy，是已有的另一条授权流程。MCP 登录不复用这个回调。多个客户端共用登录页面、授权端点和 Token 端点，各自的回调通常属于各客户端。客户端名称是注册时的自报名称，不代表已认证的平台身份。
 
-目前使用动态客户端注册（DCR）和 S256 PKCE。ChatGPT 支持 DCR；填写 MCP 地址并选择 OAuth 后，由客户端发起注册/授权，回调以其管理界面给出的精确地址为准。未实现 CIMD，元数据不会声明支持它。其他客户端需支持远程 Streamable HTTP MCP 和 OAuth。2026-10-10 已通过 Codex 原生客户端完成只读 OAuth、工具发现与账号/会议查询，见 [Codex 实测与调试](CODEX_TEST.md)；ChatGPT、Muse、WorkBuddy 的账号连接仍未实际验证。
+目前同时支持动态客户端注册（DCR）、客户端 ID 元数据文档（CIMD，`client_id_metadata_document_supported: true`）和 S256 PKCE。ChatGPT/Codex 等宿主可优先通过 CIMD（带 SSRF 防护与元数据严格校验）自动注册，也可回退使用 DCR；填写 MCP 地址并选择 OAuth 后，由客户端发起注册/授权，回调以其管理界面给出的精确地址为准。其他客户端需支持远程 Streamable HTTP MCP 和 OAuth。2026-10-10 已通过 Codex 原生客户端完成只读 OAuth、工具发现与账号/会议查询，见 [Codex 实测与调试](CODEX_TEST.md)；ChatGPT、Muse、WorkBuddy 的账号连接仍未实际验证。
 
 参考：[OpenAI MCP 授权文档](https://developers.openai.com/plugins/build/auth)、[MCP 授权规范](https://modelcontextprotocol.io/specification/latest/basic/authorization)。
 

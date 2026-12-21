@@ -938,6 +938,98 @@ class AccountOAuthTests(unittest.TestCase):
         self.assertNotIn('Mcp-Session-Id', listed.headers)
         self.assertTrue(any(t['name'] == 'list_meetings' for t in listed.json()['result']['tools']))
 
+    def test_cimd_discovery_flow_and_caching(self):
+        from lynse_remote import is_cimd_client_id, validate_cimd_client, _resolve_public_ip
+
+        # 1. Discovery metadata advertises CIMD support.
+        discovery = self.client.get('/.well-known/oauth-authorization-server').json()
+        self.assertIs(discovery.get('client_id_metadata_document_supported'), True)
+
+        # 2. URL validation rules.
+        self.assertTrue(is_cimd_client_id('https://client.example.com/.well-known/oauth-client.json'))
+        for bad in (
+            'http://client.example.com/client.json',
+            'https://client.example.com',
+            'https://client.example.com/',
+            'https://client.example.com/a/../client.json',
+            'https://user:pass@client.example.com/client.json',
+            'https://client.example.com/client.json#frag',
+            'https://client.example.com:8443/client.json',
+            'not-a-url',
+        ):
+            self.assertFalse(is_cimd_client_id(bad), bad)
+
+        # 3. SSRF guard rejects loopback/private/link-local IPs.
+        for ip in ('127.0.0.1', '10.0.0.1', '169.254.169.254', '192.168.1.1', '::1'):
+            with patch('lynse_remote.socket.getaddrinfo', return_value=[(2, 1, 6, '', (ip, 443))]):
+                with self.assertRaises(ValueError):
+                    _resolve_public_ip('evil.example.com', 443)
+
+        # 4. Metadata validation rejects mismatched client_id, client_secret, or non-none auth.
+        cid = 'https://codex.example.com/oauth/client.json'
+        base_doc = {
+            'client_id': cid,
+            'client_name': 'Codex CIMD',
+            'redirect_uris': ['http://127.0.0.1:4321/callback'],
+            'token_endpoint_auth_method': 'none',
+            'grant_types': ['authorization_code', 'refresh_token'],
+            'response_types': ['code'],
+        }
+        with self.assertRaises(ValueError):
+            validate_cimd_client(cid, base_doc | {'client_id': 'https://other.example.com/c.json'}, ('workbuddy',))
+        with self.assertRaises(ValueError):
+            validate_cimd_client(cid, base_doc | {'client_secret': 'nope'}, ('workbuddy',))
+        with self.assertRaises(ValueError):
+            validate_cimd_client(cid, base_doc | {'token_endpoint_auth_method': 'client_secret_post'}, ('workbuddy',))
+        with self.assertRaises(ValueError):
+            validate_cimd_client(cid, base_doc | {'redirect_uris': ['http://evil.example.com/cb']}, ('workbuddy',))
+
+        # 5. End-to-end /authorize -> consent -> /token with CIMD fetcher called only once (cached).
+        calls = []
+
+        def fake_fetch(url):
+            calls.append(url)
+            return base_doc, 3600
+
+        provider = self.app.state.oauth_provider
+        original_fetcher = provider.cimd_fetcher
+        provider.cimd_fetcher = fake_fetch
+        self.addCleanup(setattr, provider, 'cimd_fetcher', original_fetcher)
+
+        verifier = 'c' * 43
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+        auth = self.client.get('/authorize', params={
+            'client_id': cid,
+            'response_type': 'code',
+            'redirect_uri': 'http://127.0.0.1:4321/callback',
+            'code_challenge': challenge,
+            'code_challenge_method': 'S256',
+            'scope': 'lynse:read',
+            'resource': RESOURCE,
+        }, follow_redirects=False)
+        self.assertEqual(auth.status_code, 302, auth.text)
+        ticket = parse_qs(urlsplit(auth.headers['location']).query)['ticket'][0]
+        ctx = self.web.get(API_PATH + '/context', params={'ticket': ticket}).json()
+        self.assertEqual(ctx['client_name'], 'Codex CIMD')
+        self.assertEqual(ctx['redirect_origin'], 'http://127.0.0.1:4321')
+        self.web.post(API_PATH + '/phone-login', json={'phone': '13900000099', 'code': '123456', 'ticket': ticket},
+                      headers={'Origin': WEB, 'X-MCP-CSRF': ctx['csrf']})
+        consent = self.web.post(API_PATH + '/consent', json={'ticket': ticket, 'decision': 'allow'},
+                                headers={'Origin': WEB, 'X-MCP-CSRF': ctx['csrf']})
+        self.assertEqual(consent.status_code, 200, consent.text)
+        code = parse_qs(urlsplit(consent.json()['redirect_uri']).query)['code'][0]
+        tokens = self.client.post('/token', data={
+            'grant_type': 'authorization_code',
+            'code': code,
+            'client_id': cid,
+            'redirect_uri': 'http://127.0.0.1:4321/callback',
+            'code_verifier': verifier,
+            'resource': RESOURCE,
+        })
+        self.assertEqual(tokens.status_code, 200, tokens.text)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNotNone(asyncio.run(provider.verify_token(tokens.json()['access_token'])))
+
 
 if __name__ == '__main__':
     unittest.main()

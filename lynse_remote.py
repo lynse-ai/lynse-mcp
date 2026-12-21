@@ -4,9 +4,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass, field
+import http.client
+from ipaddress import ip_address
+import json
 import os
 import re
 import secrets
+import socket
+import ssl
 import time
 from typing import Literal
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
@@ -171,9 +176,173 @@ def authorization_view(grant_id: str, record: dict, now: float | None = None):
             "authorized_at": record["authorized_at"], "expires_at": record["grant_expires"]}
 
 
+CIMD_MAX_URL = 2048
+CIMD_MAX_BYTES = 16384
+CIMD_TIMEOUT = 3.0
+CIMD_MIN_TTL = 60
+CIMD_DEFAULT_TTL = 3600
+CIMD_MAX_TTL = 86400
+CIMD_SUPPORTED_GRANTS = frozenset({"authorization_code", "refresh_token"})
+
+
+def is_cimd_client_id(value: str) -> bool:
+    """Return True if value is a syntactically valid OAuth CIMD URL client_id."""
+    if not isinstance(value, str) or not value.startswith("https://") or len(value) > CIMD_MAX_URL:
+        return False
+    try:
+        p = urlsplit(value)
+        port = p.port
+    except ValueError:
+        return False
+    if (p.scheme != "https" or not p.hostname or p.username is not None or p.password is not None
+            or p.fragment or port not in (None, 443) or not p.path or p.path == "/"):
+        return False
+    return all(seg not in {".", ".."} for seg in p.path.split("/"))
+
+
+def _allowed_redirect_uri(uri: str, redirect_schemes: tuple[str, ...]) -> bool:
+    try:
+        p = urlsplit(uri)
+    except ValueError:
+        return False
+    allowed = (p.scheme == "https" and bool(p.hostname)) or (
+        p.scheme == "http" and p.hostname in {"localhost", "127.0.0.1", "::1"}
+    ) or p.scheme in redirect_schemes
+    return bool(allowed and not p.fragment and p.username is None and p.password is None)
+
+
+def _resolve_public_ip(hostname: str, port: int) -> str:
+    infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError("CIMD host resolution returned no addresses")
+    ips: list[str] = []
+    for info in infos:
+        raw_ip = info[4][0]
+        addr = ip_address(raw_ip)
+        if not addr.is_global:
+            raise ValueError("CIMD host resolved to a non-public address")
+        ips.append(str(addr))
+    return ips[0]
+
+
+def _parse_cimd_cache_ttl(cache_control: str | None) -> int:
+    if not cache_control:
+        return CIMD_DEFAULT_TTL
+    lowered = cache_control.lower()
+    if "no-store" in lowered:
+        # Short local cache so one /authorize -> /token -> /revoke sequence shares the
+        # validated document without hammering the client host.
+        return min(300, CIMD_DEFAULT_TTL)
+    match = re.search(r"max-age=(\d+)", lowered)
+    if not match:
+        return CIMD_DEFAULT_TTL
+    return max(CIMD_MIN_TTL, min(CIMD_MAX_TTL, int(match.group(1))))
+
+
+def fetch_cimd_document(client_id: str) -> tuple[dict, int]:
+    """Fetch a CIMD JSON document with SSRF protection (pinned public IP, no redirects)."""
+    if not is_cimd_client_id(client_id):
+        raise ValueError("Invalid CIMD client_id URL")
+    p = urlsplit(client_id)
+    hostname = p.hostname
+    if not hostname:
+        raise ValueError("Missing CIMD hostname")
+    port = p.port or 443
+    target_ip = _resolve_public_ip(hostname, port)
+    path = p.path + (f"?{p.query}" if p.query else "")
+
+    context = ssl.create_default_context()
+    raw_sock = socket.create_connection((target_ip, port), timeout=CIMD_TIMEOUT)
+    tls_sock = None
+    try:
+        tls_sock = context.wrap_socket(raw_sock, server_hostname=hostname)
+        tls_sock.settimeout(CIMD_TIMEOUT)
+        conn = http.client.HTTPSConnection(hostname, port, timeout=CIMD_TIMEOUT, context=context)
+        conn.sock = tls_sock
+        conn.request(
+            "GET",
+            path,
+            headers={
+                "Host": hostname if port == 443 else f"{hostname}:{port}",
+                "Accept": "application/json",
+                "User-Agent": "Lynse-MCP-OAuth/1.0",
+                "Connection": "close",
+            },
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"CIMD fetch returned HTTP {response.status}")
+        ctype = (response.getheader("Content-Type") or "").partition(";")[0].strip().lower()
+        if ctype != "application/json" and not ctype.endswith("+json"):
+            raise ValueError("CIMD document must use a JSON Content-Type")
+        payload = response.read(CIMD_MAX_BYTES + 1)
+        if len(payload) > CIMD_MAX_BYTES:
+            raise ValueError("CIMD document exceeds maximum size")
+        ttl = _parse_cimd_cache_ttl(response.getheader("Cache-Control"))
+    finally:
+        if tls_sock is not None:
+            tls_sock.close()
+        else:
+            raw_sock.close()
+    document = json.loads(payload.decode("utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("CIMD document must be a JSON object")
+    return document, ttl
+
+
+def validate_cimd_client(
+    client_id: str,
+    doc: dict,
+    redirect_schemes: tuple[str, ...],
+) -> OAuthClientInformationFull:
+    """Validate a fetched CIMD metadata object and convert it into an SDK client."""
+    if not isinstance(doc, dict) or doc.get("client_id") != client_id:
+        raise ValueError("CIMD client_id must exactly match the document URL")
+    if "client_secret" in doc and doc["client_secret"] is not None:
+        raise ValueError("CIMD clients cannot declare a client_secret")
+    auth_method = doc.get("token_endpoint_auth_method", "none")
+    if auth_method != "none":
+        raise ValueError("CIMD clients must use token_endpoint_auth_method 'none'")
+    redirects = doc.get("redirect_uris")
+    if (not isinstance(redirects, list) or not 1 <= len(redirects) <= 10
+            or not all(isinstance(u, str) and _allowed_redirect_uri(u, redirect_schemes) for u in redirects)):
+        raise ValueError("CIMD redirect_uris must contain 1 to 10 permitted URIs")
+    grant_types = doc.get("grant_types", ["authorization_code", "refresh_token"])
+    if (not isinstance(grant_types, list) or "authorization_code" not in grant_types
+            or not set(grant_types).issubset(CIMD_SUPPORTED_GRANTS)):
+        raise ValueError("Unsupported CIMD grant_types")
+    response_types = doc.get("response_types", ["code"])
+    if not isinstance(response_types, list) or response_types != ["code"]:
+        raise ValueError("Unsupported CIMD response_types")
+    raw_name = doc.get("client_name")
+    fallback_name = urlsplit(client_id).hostname or DEFAULT_CLIENT_NAME
+    client_name = (
+        raw_name.strip()[:120]
+        if isinstance(raw_name, str) and raw_name.strip() and raw_name.isprintable()
+        else fallback_name[:120]
+    )
+    raw_scope = doc.get("scope")
+    if isinstance(raw_scope, str) and raw_scope.strip():
+        scopes = [s for s in dict.fromkeys(raw_scope.split()) if s in {READ, WRITE}]
+        scope_str = " ".join(scopes) if READ in scopes else f"{READ} {WRITE}"
+    else:
+        scope_str = f"{READ} {WRITE}"
+    return OAuthClientInformationFull.model_validate({
+        "client_id": client_id,
+        "client_name": client_name,
+        "redirect_uris": redirects,
+        "token_endpoint_auth_method": "none",
+        "grant_types": grant_types,
+        "response_types": response_types,
+        "scope": scope_str,
+    })
+
+
 class AccountOAuthProvider:
-    def __init__(self, settings: Settings, store: OAuthStore, backend: AccountBackend):
+    def __init__(self, settings: Settings, store: OAuthStore, backend: AccountBackend,
+                 cimd_fetcher=fetch_cimd_document):
         self.settings, self.store, self.backend = settings, store, backend
+        self.cimd_fetcher = cimd_fetcher
         # Match RFC 8414/9207 canonical issuer form (no trailing slash); SDK 2.x
         # AuthSettings preserves empty paths via url_preserve_empty_path=True.
         self.issuer_origin = secure_origin(settings.resource)
@@ -206,17 +375,27 @@ class AccountOAuthProvider:
 
     async def get_client(self, client_id: str):
         value = self.store.get("client", client_id)
-        return OAuthClientInformationFull.model_validate(value) if value else None
+        if value:
+            return OAuthClientInformationFull.model_validate(value)
+        if not is_cimd_client_id(client_id) or self.cimd_fetcher is None:
+            return None
+        host = urlsplit(client_id).hostname or ""
+        if (self.store.rate_limit("cimd-global", 120, 60)
+                or self.store.rate_limit("cimd-host:" + fingerprint(host), 30, 600)):
+            return None
+        try:
+            doc, ttl = await asyncio.to_thread(self.cimd_fetcher, client_id)
+            client = validate_cimd_client(client_id, doc, self.settings.redirect_schemes)
+        except (ValueError, OSError, ssl.SSLError, http.client.HTTPException, ValidationError):
+            return None
+        self.store.put("client", client.client_id, client.model_dump(mode="json"), time.time() + ttl)
+        return client
 
     async def register_client(self, client: OAuthClientInformationFull):
         if not client.redirect_uris or len(client.redirect_uris) > 10:
             raise RegistrationError("invalid_redirect_uri", "Register 1 to 10 redirect URIs")
         for uri in client.redirect_uris:
-            p = urlsplit(str(uri))
-            allowed = (p.scheme == "https" and bool(p.hostname)) or (
-                p.scheme == "http" and p.hostname in {"localhost", "127.0.0.1", "::1"}
-            ) or p.scheme in self.settings.redirect_schemes
-            if not allowed or p.fragment or p.username or p.password:
+            if not _allowed_redirect_uri(str(uri), self.settings.redirect_schemes):
                 raise RegistrationError("invalid_redirect_uri", "Redirect URI is not permitted")
         # DCR is open, so this TTL only bounds cleanup, not trust — but it must
         # outlive the longest grant a client authorizes, or active grants lose
@@ -993,6 +1172,7 @@ class OAuthSecurityMiddleware(BaseHTTPMiddleware):
             metadata["token_endpoint_auth_methods_supported"] = ["none", "client_secret_post", "client_secret_basic"]
             metadata["revocation_endpoint_auth_methods_supported"] = ["none", "client_secret_post", "client_secret_basic"]
             metadata["authorization_response_iss_parameter_supported"] = True
+            metadata["client_id_metadata_document_supported"] = True
             response = JSONResponse(metadata)
             response.headers["Access-Control-Allow-Origin"] = "*"
         if protected:
