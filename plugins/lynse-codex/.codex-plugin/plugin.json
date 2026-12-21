@@ -1,0 +1,29 @@
+{
+  "name": "lynse",
+  "version": "0.2.4",
+  "description": "Connect Codex to Lynse meetings, transcripts, summaries, audio, folders, and todos via OAuth-protected remote MCP.",
+  "author": {
+    "name": "Lynse",
+    "url": "https://www.lynse.ai"
+  },
+  "homepage": "https://www.lynse.ai",
+  "repository": "https://github.com/lynse-ai/lynse-mcp",
+  "keywords": [
+    "lynse",
+    "mcp",
+    "meetings",
+    "transcripts",
+    "summaries",
+    "todos",
+    "oauth"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Lynse",
+    "shortDescription": "Search and summarize Lynse meetings, transcripts, and todos.",
+    "longDescription": "Connect Codex to your international Lynse account (mcp.lynse.ai) via browser OAuth with CIMD/DCR. Read meetings, transcripts, summaries, outlines, audio links, folders, and todos, and organize them with explicit confirmation.",
+    "developerName": "Lynse",
+    "category": "Productivity"
+  }
+}

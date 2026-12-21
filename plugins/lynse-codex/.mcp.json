@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "lynse": {
+      "type": "http",
+      "url": "https://mcp.lynse.ai/mcp"
+    }
+  }
+}
