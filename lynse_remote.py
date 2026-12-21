@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import time
+from typing import Literal
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -35,8 +36,16 @@ from lynse_workbuddy_review import REVIEW_NAME, REVIEW_SUBJECT, WorkBuddyReview,
 
 READ = "lynse:read"
 WRITE = "lynse:write"
+AuthorizationSource = Literal["mcp", "cli", "web"]
 COOKIE = "lynse_mcp_browser"
+# Account-center SSO session: a domain-wide cookie (path=/) so a second product's
+# /oauth/authorize finds an existing login. Kept separate from the MCP console
+# cookie above, whose path is scoped to /platform/oauth.
+ID_COOKIE = "lynse_id_session"
 API_PATH = "/platform/oauth/api"
+# Placeholder for dynamically registered clients without a name. Two anonymous
+# clients must not supersede each other, so this name never matches by name.
+DEFAULT_CLIENT_NAME = "MCP 客户端"
 # Revoked and expired authorization records stay visible for this long.
 RETENTION = 180 * 86400
 
@@ -65,16 +74,28 @@ class Settings:
     stateless_http: bool = False
     allowed_origins: tuple[str, ...] = ()
     workbuddy_review: WorkBuddyReview | None = field(default=None, repr=False)
+    # Extra browser origins allowed to call the OAuth endpoints (comma-separated
+    # env LYNSE_EXTRA_ALLOWED_ORIGINS); the desktop webview origins below are
+    # always included so the apps can fetch /oauth/* directly.
+    extra_allowed_origins: tuple[str, ...] = ()
+    web_mcp_consent_path: str = ""
+    web_sso_consent_path: str = ""
 
     def __post_init__(self):
         secure_origin(self.resource)
         if urlsplit(self.resource).path != "/mcp":
             raise ValueError("MCP public URL must use the /mcp path")
-        for origin in (self.web_origin, self.api_origin, *self.allowed_origins):
+        for origin in (self.web_origin, self.api_origin, *self.allowed_origins, *self.extra_allowed_origins):
             if secure_origin(origin) != origin:
                 raise ValueError("Website/API/allowed origin must have no path or trailing slash")
         if self.wechat_callback and self.wechat_callback != self.web_origin + "/platform/oauth/wechat":
             raise ValueError("WeChat callback must be the website's /platform/oauth/wechat page")
+        if self.web_mcp_consent_path and not re.fullmatch(
+                r"/(?:[A-Za-z0-9_-]+/)*login/authorize", self.web_mcp_consent_path):
+            raise ValueError("The MCP consent page must be a local /login/authorize path")
+        if self.web_sso_consent_path and not re.fullmatch(
+                r"/(?:[A-Za-z0-9_-]+/)*login/sso", self.web_sso_consent_path):
+            raise ValueError("The SSO consent page must be a local /login/sso path")
         if min(self.grant_days, self.refresh_idle_days) < 1 or self.refresh_idle_days > self.grant_days:
             raise ValueError("Grant windows must be positive and the idle window cannot exceed it")
 
@@ -100,6 +121,13 @@ class Settings:
             stateless_http=os.environ.get("LYNSE_MCP_STATELESS_HTTP", "0") == "1",
             allowed_origins=extra_origins,
             workbuddy_review=WorkBuddyReview.from_env(),
+            extra_allowed_origins=tuple(
+                origin.strip() for origin in os.environ.get("LYNSE_EXTRA_ALLOWED_ORIGINS", "").split(",")
+                if origin.strip()),
+            web_mcp_consent_path=os.environ.get("LYNSE_MCP_WEB_CONSENT_PATH", ""),
+            web_sso_consent_path=os.environ.get(
+                "LYNSE_MCP_WEB_SSO_CONSENT_PATH",
+                os.environ.get("LYNSE_OIDC_WEB_SSO_CONSENT_PATH", "/app/login/sso" if os.environ.get("LYNSE_MCP_WEB_CONSENT_PATH") else "")),
         )
 
 
@@ -119,6 +147,7 @@ def authorization_view(grant_id: str, record: dict, now: float | None = None):
         status = "expired"
     return {"authorization_id": grant_id, "client_id": record["client_id"],
             "client_name": record["client_name"], "grant_type": record.get("grant_type", "oauth"),
+            "source": record.get("source", "mcp"),
             "scopes": record["scopes"], "status": status,
             "authorized_at": record["authorized_at"], "expires_at": record["grant_expires"]}
 
@@ -128,7 +157,8 @@ class AccountOAuthProvider:
         self.settings, self.store, self.backend = settings, store, backend
         # Match RFC 8414/9207 canonical issuer form (no trailing slash); SDK 2.x
         # AuthSettings preserves empty paths via url_preserve_empty_path=True.
-        self.issuer = secure_origin(settings.resource)
+        self.issuer_origin = secure_origin(settings.resource)
+        self.issuer = self.issuer_origin
         self.review = settings.workbuddy_review
         self.review_generation = self._load_review_generation()
 
@@ -145,7 +175,7 @@ class AccountOAuthProvider:
             return record["generation"]
 
     def review_active(self, generation):
-        if not generation or generation != self.review_generation or self.review.expires <= time.time():
+        if not generation or not self.review or generation != self.review_generation or self.review.expires <= time.time():
             return False
         record = self.store.get("review-config", REVIEW_SUBJECT)
         return record is not None and record["generation"] == generation
@@ -185,11 +215,13 @@ class AccountOAuthProvider:
             raise AuthorizeError("invalid_scope", "Unsupported Lynse scopes")
         ticket = secrets.token_urlsafe(32)
         self.store.put("pending", fingerprint(ticket), {
-            "client_id": client.client_id, "client_name": (client.client_name or "MCP 客户端")[:120],
+            "client_id": client.client_id, "client_name": (client.client_name or DEFAULT_CLIENT_NAME)[:120],
             "params": params.model_dump(mode="json") | {"scopes": scopes},
             "csrf": secrets.token_urlsafe(32), "browser": None, "expires": time.time() + 600,
+            "web_account": bool(self.settings.web_mcp_consent_path),
         }, time.time() + 600)
-        return self.settings.web_origin + "/platform/oauth?" + urlencode({"ticket": ticket})
+        path = self.settings.web_mcp_consent_path or "/platform/oauth"
+        return self.settings.web_origin + path + "?" + urlencode({"ticket": ticket})
 
     async def load_authorization_code(self, client, code):
         value = self.store.get("code", fingerprint(code))
@@ -199,28 +231,123 @@ class AccountOAuthProvider:
         return GrantCode(code=code, **{k: v for k, v in value.items()
                                       if k != "token_response"})
 
-    def _issue(self, db, client_id, grant_id, scopes):
-        grant = self.store.read(db, "grant", grant_id)
-        if not self.grant_active(grant) or not set(scopes).issubset(grant["scopes"]):
+    def create_grant(self, db, *, source: AuthorizationSource, session, client_id, client_name, scopes,
+                     review_generation: str | None = None):
+        # One connection per client: a fresh consent supersedes the previous
+        # authorization of the same client, so re-authorizing never accumulates
+        # duplicate records and the old connection's tokens die immediately.
+        self._supersede_grants(db, session["subject"], source, client_id, client_name)
+        grant_id = secrets.token_urlsafe(32)
+        now = time.time()
+        expires = now + self.settings.grant_days * 86400
+        grant = {
+            "source": source, "subject": session["subject"], "scopes": scopes,
+            "expires": expires, "idle_expires": min(expires, now + self.settings.refresh_idle_days * 86400),
+        }
+        if review_generation:
+            expires = min(expires, self.review.expires)
+            grant.update(review_generation=review_generation, expires=expires,
+                         idle_expires=min(grant["idle_expires"], expires))
+            self.store.write(db, "review-data", grant_id, review_dataset(now), expires)
+        elif source in ("mcp", "web"):
+            grant.update(upstream_token=session["upstream_token"], upstream_expires=session["expires"])
+        self.store.write(db, self._kind("grant", source), grant_id, grant, expires)
+        self.store.write(db, "authorization", grant_id, {
+            "source": source, "subject": session["subject"], "client_id": client_id,
+            "client_name": client_name, "grant_type": "device_code" if source == "cli" else "oauth",
+            "scopes": scopes, "authorized_at": now, "grant_expires": expires,
+            "status": "valid", "revoked_at": None,
+        }, expires + RETENTION)
+        self._index_grant(db, session["subject"], grant_id, expires + RETENTION)
+        return grant_id
+
+    def _supersede_grants(self, db, subject: str, source: AuthorizationSource, client_id: str, client_name: str):
+        """Drop the client's previous authorization records for this source.
+
+        The new connection kicks the old one: revoking kills the whole grant
+        family (access and refresh tokens stop working at once) and deleting
+        the record keeps the list to one entry per client. Records match by
+        client_id, or by client_name for dynamically registered clients that
+        re-register with a new id; anonymous clients only ever match by id so
+        two distinct unnamed apps cannot knock each other out. SSO ("web")
+        grants are excluded — parallel product logins are legitimate.
+        """
+        if source not in ("mcp", "cli"):
+            return
+        match_name = bool(client_name) and client_name != DEFAULT_CLIENT_NAME
+        for grant_id in self.store.read(db, "user-grants", fingerprint(subject)) or []:
+            record = self.store.read(db, "authorization", grant_id)
+            if record is None or record.get("source", "mcp") != source:
+                continue
+            if record["client_id"] != client_id and not (match_name and record["client_name"] == client_name):
+                continue
+            self._revoke_grant(db, grant_id)
+            self.store.delete(db, "authorization", grant_id)
+            self._unindex_grant(db, subject, grant_id)
+
+    def resource_for(self, source: AuthorizationSource) -> str:
+        if source == "mcp":
+            return self.settings.resource
+        if source == "web":
+            # Web SSO tokens protect the account center's own endpoints (userinfo),
+            # so their audience is the issuer origin itself.
+            return self.issuer_origin
+        return self.settings.api_origin
+
+    @staticmethod
+    def _kind(kind: str, source: AuthorizationSource) -> str:
+        # Keep legacy MCP readers unable to resolve a CLI or web token from a shared DB.
+        return kind if source == "mcp" else source + "-" + kind
+
+    def active_grant(self, db, grant_id: str, *, source: AuthorizationSource):
+        grant = self.store.read(db, self._kind("grant", source), grant_id)
+        if not self.grant_active(grant):
+            return None
+        if source == "cli":
+            record = self.store.read(db, "authorization", grant_id)
+            if not record or record["status"] != "valid":
+                return None
+        return grant
+
+    def _issue(self, db, client_id, grant_id, scopes, *, source: AuthorizationSource = "mcp"):
+        grant = self.active_grant(db, grant_id, source=source)
+        if grant is None or not set(scopes).issubset(grant["scopes"]):
             raise TokenError("invalid_grant", "Authorization expired; sign in again")
         moment = time.time()
         # Refresh tokens slide a fresh idle window on every use, capped by the grant's absolute expiry.
         idle = min(moment + self.settings.refresh_idle_days * 86400, grant["expires"])
         if idle <= moment:
             raise TokenError("invalid_grant", "Authorization expired")
-        access, refresh = secrets.token_urlsafe(32), f"{grant_id}.{secrets.token_urlsafe(48)}"
         lifetime = min(900, int(grant["expires"] - moment))
+        access, refresh = self._credentials(grant_id, grant, client_id, scopes, source, moment, lifetime)
         common = {"client_id": client_id, "grant_id": grant_id, "scopes": scopes,
-                  "subject": grant["subject"], "resource": self.settings.resource}
-        self.store.write(db, "access", fingerprint(access), common | {"expires_at": int(moment) + lifetime},
+                  "subject": grant["subject"], "source": source, "resource": self.resource_for(source)}
+        self.store.write(db, self._kind("access", source), fingerprint(access),
+                         common | {"expires_at": int(moment) + lifetime},
                          moment + lifetime)
-        self.store.write(db, "refresh", fingerprint(refresh), common | {"expires_at": int(idle)}, idle)
+        self.store.write(db, self._kind("refresh", source), fingerprint(refresh),
+                         common | {"expires_at": int(idle)}, idle)
         grant["idle_expires"] = idle
-        self.store.write(db, "grant", grant_id, grant, grant["expires"])
+        self.store.write(db, self._kind("grant", source), grant_id, grant, grant["expires"])
         return OAuthToken(access_token=access, token_type="Bearer", expires_in=lifetime,
                           refresh_token=refresh, scope=" ".join(scopes))
 
-    async def exchange_authorization_code(self, client, authorization_code):
+    def _credentials(self, grant_id, grant, client_id, scopes, source: AuthorizationSource, moment, lifetime):
+        """Access/refresh pair for one issuance. Web SSO access tokens are RS256
+        JWTs (docs/lynse-sso-architecture.md §6.2) signed by the OIDC module's
+        signer; the store record still keys on the full token string, so
+        revocation checks stay uniform. MCP/CLI keep opaque tokens."""
+        if source == "web" and getattr(self, "jwt_signer", None):
+            access = self.jwt_signer(
+                {"sub": grant["subject"], "grant_id": grant_id, "client_id": client_id,
+                 "scope": " ".join(scopes), "jti": secrets.token_urlsafe(16)},
+                lifetime)
+        else:
+            access = secrets.token_urlsafe(32)
+        return access, f"{grant_id}.{secrets.token_urlsafe(48)}"
+
+    async def exchange_authorization_code(self, client, authorization_code, *,
+                                          source: AuthorizationSource = "mcp"):
         key = fingerprint(authorization_code.code)
         with self.store.transaction() as db:
             value = self.store.read(db, "code", key)
@@ -238,10 +365,10 @@ class AccountOAuthProvider:
                 # discard the credentials it just stored. No new token is minted,
                 # the window is bounded by the code's original 120s lifetime, and
                 # a revoked or expired grant still fails closed.
-                if not self.grant_active(self.store.read(db, "grant", value["grant_id"])):
+                if not self.active_grant(db, value["grant_id"], source=source):
                     raise TokenError("invalid_grant", "Authorization expired; sign in again")
                 return OAuthToken.model_validate(replay)
-            token = self._issue(db, client.client_id, value["grant_id"], value["scopes"])
+            token = self._issue(db, client.client_id, value["grant_id"], value["scopes"], source=source)
             value["token_response"] = token.model_dump(mode="json")
             self.store.write(db, "code", key, value, value["expires_at"])
             return token
@@ -252,13 +379,11 @@ class AccountOAuthProvider:
         if not value:
             # RFC 9700 4.14: presenting a rotated (consumed) refresh token revokes
             # its whole grant family; the SDK turns the missing row into invalid_grant.
-            grant_id = self._refresh_grant_id(refresh_token)
-            ring = self.store.get("consumed", grant_id) if grant_id else None
-            if ring and key in ring["fingerprints"]:
+            if self._refresh_grant_id(refresh_token):
                 with self.store.transaction() as db:
-                    self._revoke_grant(db, grant_id)
+                    self._revoke_refresh_replay(db, refresh_token, client.client_id, "mcp")
             return None
-        if value["client_id"] != client.client_id:
+        if not self._matches_token(value, client.client_id, "mcp"):
             return None
         return GrantRefresh(token=refresh_token, **value)
 
@@ -267,13 +392,15 @@ class AccountOAuthProvider:
         head, _, _ = token.partition(".")
         return head if re.fullmatch(r"[A-Za-z0-9_-]{43}", head) else ""
 
-    def _check_refresh_replay(self, db, token: str):
-        """RFC 9700 4.14: reusing a rotated refresh token revokes its whole grant family."""
+    def _revoke_refresh_replay(self, db, token: str, client_id: str, source: AuthorizationSource):
+        """Revoke a rotated token's family only after verifying its client and source."""
         grant_id = self._refresh_grant_id(token)
         ring = self.store.read(db, "consumed", grant_id) if grant_id else None
-        if ring and fingerprint(token) in ring["fingerprints"]:
+        authorization = self.store.read(db, "authorization", grant_id) if ring else None
+        if (authorization and authorization["client_id"] == client_id
+                and authorization.get("source", "mcp") == source
+                and fingerprint(token) in ring["fingerprints"]):
             self._revoke_grant(db, grant_id)
-            raise TokenError("invalid_grant", "Refresh token replay detected")
 
     def _mark_consumed(self, db, grant_id: str, key: str, retention: float):
         ring = self.store.read(db, "consumed", grant_id) or {"fingerprints": []}
@@ -281,24 +408,63 @@ class AccountOAuthProvider:
         self.store.write(db, "consumed", grant_id, ring, retention)
 
     async def exchange_refresh_token(self, client, refresh_token, scopes):
+        return self.rotate_refresh_token(client.client_id, refresh_token.token, scopes, source="mcp")
+
+    def _matches_token(self, value, client_id: str, source: AuthorizationSource) -> bool:
+        return (value["client_id"] == client_id and value.get("source", "mcp") == source
+                and value["resource"] == self.resource_for(source))
+
+    def rotate_refresh_token(self, client_id: str, token: str, scopes=None, *, source: AuthorizationSource):
         with self.store.transaction() as db:
-            token = refresh_token.token
             key = fingerprint(token)
-            value = self.store.read(db, "refresh", key)
-            if not value or value["client_id"] != client.client_id or not set(scopes).issubset(value["scopes"]):
-                self._check_refresh_replay(db, token)
-                raise TokenError("invalid_grant", "Refresh token already used or expired")
-            grant = self.store.read(db, "grant", value["grant_id"])
-            if not self.grant_active(grant):
-                raise TokenError("invalid_grant", "Authorization expired; sign in again")
-            self.store.delete(db, "refresh", key)
-            self._mark_consumed(db, value["grant_id"], key, grant["expires"])
-            return self._issue(db, client.client_id, value["grant_id"], scopes)
+            kind = self._kind("refresh", source)
+            value = self.store.read(db, kind, key)
+            if value is None:
+                self._revoke_refresh_replay(db, token, client_id, source)
+            elif self._matches_token(value, client_id, source):
+                requested_scopes = value["scopes"] if scopes is None else scopes
+                # lynse:read is the floor for MCP/CLI API access; web SSO scopes
+                # (openid/profile/email) have no such floor, only the subset rule.
+                in_range = (set(requested_scopes).issubset(value["scopes"])
+                            if source == "web"
+                            else READ in requested_scopes and set(requested_scopes).issubset(value["scopes"]))
+                if not in_range:
+                    raise TokenError("invalid_scope", "The requested scope exceeds this authorization")
+                grant = self.active_grant(db, value["grant_id"], source=source)
+                if grant is None:
+                    raise TokenError("invalid_grant", "Authorization expired; sign in again")
+                self.store.delete(db, kind, key)
+                self._mark_consumed(db, value["grant_id"], key, grant["expires"])
+                return self._issue(db, client_id, value["grant_id"], requested_scopes, source=source)
+        # Report failure after committing a possible replay-triggered revocation.
+        raise TokenError("invalid_grant", "Refresh token already used or expired")
+
+    def access_record(self, token: str, *, source: AuthorizationSource):
+        value = self.store.get(self._kind("access", source), fingerprint(token))
+        if (value is None or value.get("source", "mcp") != source
+                or value["resource"] != self.resource_for(source)):
+            return None
+        grant = self.store.get(self._kind("grant", source), value["grant_id"])
+        if not self.grant_active(grant):
+            return None
+        if source == "cli":
+            record = self.store.get("authorization", value["grant_id"])
+            if not record or record["status"] != "valid":
+                return None
+        return value
+
+    def refresh_record(self, client_id: str, token: str, *, source: AuthorizationSource):
+        """Inspect a session without rotating its token or handling replay."""
+        with self.store.transaction() as db:
+            value = self.store.read(db, self._kind("refresh", source), fingerprint(token))
+            if (value and self._matches_token(value, client_id, source)
+                    and self.active_grant(db, value["grant_id"], source=source)):
+                return value
+        return None
 
     async def verify_token(self, token: str):
-        value = self.store.get("access", fingerprint(token))
-        grant = self.store.get("grant", value["grant_id"]) if value else None
-        if not value or not self.grant_active(grant):
+        value = self.access_record(token, source="mcp")
+        if value is None:
             return None
         return AccessToken(token=token, client_id=value["client_id"], scopes=value["scopes"],
                            expires_at=value["expires_at"], resource=self.settings.resource,
@@ -308,23 +474,28 @@ class AccountOAuthProvider:
         return await self.verify_token(token)
 
     async def revoke_token(self, token):
+        self.revoke_client_token(token.client_id, token.token, source="mcp")
+
+    def revoke_client_token(self, client_id: str, token: str, *, source: AuthorizationSource):
         with self.store.transaction() as db:
             for kind in ("access", "refresh"):
-                value = self.store.read(db, kind, fingerprint(token.token))
-                if value:
+                value = self.store.read(db, self._kind(kind, source), fingerprint(token))
+                if value and self._matches_token(value, client_id, source):
                     # RFC 7009 revocation ends the whole authorization; the
                     # record stays visible as revoked for the user to delete.
                     self._revoke_grant(db, value["grant_id"])
                     break
 
-    def _revoke_grant(self, db, grant_id: str):
+    def _revoke_grant(self, db, grant_id: str, *, status: Literal["revoked", "reset_required"] = "revoked"):
         record = self.store.read(db, "authorization", grant_id)
         if record is not None:
-            record["status"], record["revoked_at"] = "revoked", time.time()
+            record["status"], record["revoked_at"] = status, time.time()
             self.store.write(db, "authorization", grant_id, record, time.time() + RETENTION)
         # Deleting the grant row is what kills the family: verify_token and the
         # refresh path both require it, so lingering token rows turn inert.
         self.store.delete(db, "grant", grant_id)
+        self.store.delete(db, "cli-grant", grant_id)
+        self.store.delete(db, "web-grant", grant_id)
         self.store.delete(db, "consumed", grant_id)
         self.store.delete(db, "review-data", grant_id)
 
@@ -347,10 +518,16 @@ class AccountOAuthProvider:
     def list_authorizations(self, subject: str):
         with self.store.transaction() as db:
             grant_ids = self.store.read(db, "user-grants", fingerprint(subject)) or []
-            records = [(key, value) for key in grant_ids
-                       if (value := self.store.read(db, "authorization", key))]
-        records.sort(key=lambda item: item[1].get("authorized_at", 0), reverse=True)
-        return [authorization_view(key, value) for key, value in records]
+            records = []
+            for grant_id in grant_ids:
+                record = self.store.read(db, "authorization", grant_id)
+                if record is None:
+                    continue
+                if (record["status"] == "valid"
+                        and self.active_grant(db, grant_id, source=record.get("source", "mcp")) is None):
+                    record = record | {"status": "expired"}
+                records.append(authorization_view(grant_id, record))
+        return sorted(records, key=lambda record: record["authorized_at"], reverse=True)
 
     def principal(self):
         access = get_access_token()
@@ -403,11 +580,13 @@ class WebsiteBridge:
     # Login actions run inside a ticket flow or ticketless from the console page;
     # authorization records are always account-scope and never use a ticket.
     LOGIN_ACTIONS = {"sms", "phone-login", "logout", "wechat-start", "wechat-complete", "token-login"}
-    ACCOUNT_ACTIONS = {"authorizations", "authorization-revoke", "authorization-delete"}
+    ACCOUNT_ACTIONS = {"authorizations", "authorization-revoke", "authorization-unbind",
+                       "authorization-reset", "authorization-delete"}
 
     def __init__(self, provider):
         self.provider = provider
         self.store, self.backend, self.settings = provider.store, provider.backend, provider.settings
+        self.device_authorization = False
 
     async def handle(self, request):
         try:
@@ -419,6 +598,9 @@ class WebsiteBridge:
                 raise AccountError("授权请求无效，请重新连接。")
             action = request.path_params["action"]
             cookie = request.cookies.get(COOKIE) or secrets.token_urlsafe(32)
+            # The SSO cookie is minted up front (even before a login happens) so the
+            # browser keeps one stable identity across products on this domain.
+            id_cookie = request.cookies.get(ID_COOKIE) or secrets.token_urlsafe(32)
             browser_key = fingerprint(cookie)
             if action in self.ACCOUNT_ACTIONS or (action in self.LOGIN_ACTIONS and not ticket):
                 return await self._account(request, action, body, cookie, browser_key)
@@ -438,22 +620,31 @@ class WebsiteBridge:
                 else:
                     pending["browser"] = browser_key
                     self.store.write(db, "pending", key, pending, pending["expires"])
+            web_account = pending.get("web_account", False)
             if action == "context" and request.method == "GET":
-                session = self._ticket_session(pending, browser_key)
+                # A product-SSO login (id-session) counts as logged in on the
+                # consent page too — the visitor shouldn't re-enter credentials
+                # just because the console cookie is missing.
+                session = None if web_account else self._ticket_session(pending, browser_key, id_cookie)
                 response = JSONResponse({"client_name": pending["client_name"], "scopes": pending["params"]["scopes"],
                                          "csrf": pending["csrf"], "user": {"name": session["name"]} if session else None,
-                                         "wechat_enabled": bool(self.settings.wechat_callback)})
+                                         "wechat_enabled": bool(self.settings.wechat_callback),
+                                         "web_account": web_account,
+                                         "source": pending.get("source", "mcp")})
                 response.set_cookie(COOKIE, cookie, httponly=True, secure=self.settings.web_origin.startswith("https:"),
                                     samesite="lax", path="/platform/oauth", max_age=86400)
                 return response
             if request.method != "POST":
                 return JSONResponse({"error": "Method not allowed"}, status_code=405)
-            if self._uses_review_phone(action, body):
+            if not web_account and self._uses_review_phone(action, body):
                 return self._review_login(action, body, browser_key, key, pending)
             peer = request.client.host if request.client else "unknown"
             if self.store.rate_limit("website:" + peer + ":" + action, 20, 600):
                 return JSONResponse({"error": "操作过于频繁，请稍后重试。"}, status_code=429)
-            if action in self.LOGIN_ACTIONS:
+            if web_account and action == "mcp-account":
+                session, avatar = await self._verified_web_session(body)
+                return JSONResponse({"subject": session["subject"], "name": session["name"], "avatar_url": avatar})
+            if not web_account and action in self.LOGIN_ACTIONS:
                 if "review_generation" in pending:
                     if action != "logout":
                         raise AccountError("请先切换账号再登录。")
@@ -463,16 +654,23 @@ class WebsiteBridge:
                             latest.pop("review_generation", None)
                             self.store.write(db, "pending", key, latest, latest["expires"])
                     return JSONResponse({"ok": True})
-                return await self._login_action(action, body, browser_key, key)
+                return await self._login_action(action, body, browser_key, key, id_cookie)
             if action == "consent":
                 decision = body.get("decision")
                 if decision not in {"allow", "deny"}:
                     raise AccountError("请选择允许或拒绝授权。")
-                review_generation = pending.get("review_generation")
-                session = self._ticket_session(pending, browser_key)
+                review_generation = None if web_account else pending.get("review_generation")
+                session = None
                 if decision == "allow":
-                    if not session:
-                        raise AccountError("请先登录你的 Lynse 账号。")
+                    if web_account:
+                        session, _ = await self._verified_web_session(body)
+                        if body.get("subject") != session["subject"]:
+                            raise AccountError("当前账号已变化，请重新确认后再授权。")
+                        session["expires"] = time.time() + session["lifetime"]
+                    else:
+                        session = self._ticket_session(pending, browser_key, id_cookie)
+                        if not session:
+                            raise AccountError("请先登录你的 Lynse 账号。")
                     if review_generation is None:
                         user = await asyncio.to_thread(self.backend.current_user, session["upstream_token"])
                         if str(user["id"]) != session["subject"]:
@@ -490,29 +688,13 @@ class WebsiteBridge:
                     if decision == "deny":
                         redirect_args["error"] = "access_denied"
                     else:
-                        code, grant_id = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-                        # The grant owns its own absolute lifetime, decoupled from the
-                        # browser login session; the upstream credential keeps the
-                        # session's short lifetime and is refreshed by website logins.
-                        now = time.time()
-                        expires = now + self.provider.settings.grant_days * 86400
-                        grant = {"subject": session["subject"], "scopes": params["scopes"], "expires": expires,
-                                 "idle_expires": now + self.provider.settings.refresh_idle_days * 86400}
-                        if review_generation:
-                            expires = min(expires, self.provider.review.expires)
-                            grant.update(review_generation=review_generation, expires=expires,
-                                         idle_expires=min(grant["idle_expires"], expires))
-                            self.store.write(db, "review-data", grant_id, review_dataset(now), expires)
-                        else:
-                            grant.update(upstream_token=session["upstream_token"], upstream_expires=session["expires"])
-                        self.store.write(db, "grant", grant_id, grant, expires)
-                        self.store.write(db, "authorization", grant_id, {
-                            "subject": session["subject"], "client_id": pending["client_id"],
-                            "client_name": pending["client_name"], "grant_type": "oauth",
-                            "scopes": params["scopes"], "authorized_at": now,
-                            "grant_expires": expires, "status": "valid", "revoked_at": None,
-                        }, expires + RETENTION)
-                        self.provider._index_grant(db, session["subject"], grant_id, expires + RETENTION)
+                        code = secrets.token_urlsafe(32)
+                        grant_id = self.provider.create_grant(
+                            db, source=pending.get("source", "mcp"), session=session,
+                            client_id=pending["client_id"],
+                            client_name=pending["client_name"], scopes=params["scopes"],
+                            review_generation=review_generation,
+                        )
                         auth_code = {"client_id": pending["client_id"], "grant_id": grant_id,
                                      "scopes": params["scopes"], "expires_at": time.time() + 120,
                                      "subject": session["subject"], "code_challenge": params["code_challenge"],
@@ -529,9 +711,9 @@ class WebsiteBridge:
             message = str(exc) if isinstance(exc, AccountError) else "授权请求无效，请重新连接。"
             return JSONResponse({"error": message}, status_code=400)
 
-    def _ticket_session(self, pending, browser_key):
+    def _ticket_session(self, pending, browser_key, id_cookie=""):
         if "review_generation" not in pending:
-            return self.store.get("browser", browser_key)
+            return self.store.get("browser", browser_key) or self._id_session(id_cookie)
         if self.provider.review_active(pending["review_generation"]):
             return {"subject": REVIEW_SUBJECT, "name": REVIEW_NAME}
         return None
@@ -559,7 +741,17 @@ class WebsiteBridge:
             self.store.write(db, "pending", key, latest, latest["expires"])
         return JSONResponse({"user": {"name": REVIEW_NAME}})
 
-    async def _login_action(self, action, body, browser_key, ticket_key):
+    async def _verified_web_session(self, body):
+        token = body.get("token", "")
+        if not isinstance(token, str) or not token or len(token) > 512:
+            raise AccountError("登录状态无效，请重新登录网页版。")
+        user = await asyncio.to_thread(self.backend.current_user, token)
+        avatar = user.get("avatarUrl")
+        session = {"upstream_token": token, "subject": str(user["id"]),
+                   "name": str(user.get("nickname") or "Lynse 用户")[:80], "lifetime": 86400}
+        return session, avatar if isinstance(avatar, str) and avatar.startswith("https://") else None
+
+    async def _login_action(self, action, body, browser_key, ticket_key, id_cookie=""):
         """Shared login/logout/wechat handling for ticket and console flows."""
         if action in {"sms", "phone-login"}:
             if self._uses_review_phone(action, body):
@@ -577,25 +769,27 @@ class WebsiteBridge:
             session = await asyncio.to_thread(self.backend.phone_login, phone, code)
             session = self._save_session(browser_key, session)
             self._refresh_grant_credentials(session)
-            return JSONResponse({"user": {"name": session["name"]}})
+            return self._save_id_session(JSONResponse({"user": {"name": session["name"]}}),
+                                         id_cookie, session)
         if action == "token-login":
             # The web console hands over its own account token; verification via
             # the account backend matches the phone-login trust level without a
             # second SMS round. Origin/CSRF/rate limits apply as for every
             # ticketless POST.
-            token = body.get("token", "")
-            if not isinstance(token, str) or not token or len(token) > 512:
-                raise AccountError("登录状态无效，请重新登录网页版。")
-            user = await asyncio.to_thread(self.backend.current_user, token)
-            session = {"upstream_token": token, "subject": str(user["id"]),
-                       "name": str(user.get("nickname") or "Lynse 用户")[:80], "lifetime": 86400}
+            session, _ = await self._verified_web_session(body)
             session = self._save_session(browser_key, session)
             self._refresh_grant_credentials(session)
-            return JSONResponse({"user": {"name": session["name"]}})
+            return self._save_id_session(JSONResponse({"user": {"name": session["name"]}}),
+                                         id_cookie, session)
         if action == "logout":
             with self.store.transaction() as db:
                 self.store.delete(db, "browser", browser_key)
-            return JSONResponse({"ok": True})
+                if id_cookie:
+                    self.store.delete(db, "id-session", fingerprint(id_cookie))
+            response = JSONResponse({"ok": True})
+            response.delete_cookie(COOKIE, path="/platform/oauth")
+            response.delete_cookie(ID_COOKIE, path="/")
+            return response
         if action == "wechat-start":
             if not self.settings.wechat_callback:
                 raise AccountError("微信登录暂未配置，请使用手机验证码登录。")
@@ -620,7 +814,31 @@ class WebsiteBridge:
         session = await asyncio.to_thread(self.backend.wechat_login, code, state)
         session = self._save_session(browser_key, session)
         self._refresh_grant_credentials(session)
-        return JSONResponse({"user": {"name": session["name"]}})
+        return self._save_id_session(JSONResponse({"user": {"name": session["name"]}}),
+                                     id_cookie, session)
+
+    def _id_session(self, id_cookie: str):
+        """The account-center SSO session for this browser, if any."""
+        if not id_cookie:
+            return None
+        session = self.store.get("id-session", fingerprint(id_cookie))
+        return session if session and session.get("expires", 0) > time.time() else None
+
+    def _save_id_session(self, response, id_cookie: str, session):
+        """Mirror a successful login into the domain-wide SSO session. Lives in
+        the same browser cookie when possible so repeated logins replace it."""
+        expires = min(session["expires"], time.time() + 86400)
+        if not id_cookie:
+            id_cookie = secrets.token_urlsafe(32)
+        self.store.put("id-session", fingerprint(id_cookie), {
+            "subject": session["subject"], "name": session["name"],
+            "upstream_token": session["upstream_token"], "expires": expires,
+        }, expires)
+        response.set_cookie(ID_COOKIE, id_cookie, httponly=True,
+                            secure=self.settings.web_origin.startswith("https:"),
+                            samesite="lax", path="/",
+                            max_age=max(1, int(expires - time.time())))
+        return response
 
     def _browser_csrf(self, db, browser_key, create=True):
         guard = self.store.read(db, "browser-csrf", browser_key)
@@ -629,33 +847,40 @@ class WebsiteBridge:
             self.store.write(db, "browser-csrf", browser_key, guard, time.time() + 86400)
         return guard
 
+    def validate_console_post(self, request, action: str, browser_key: str):
+        if request.headers.get("origin") != self.settings.web_origin:
+            return JSONResponse({"error": "授权请求校验失败，请重新打开页面。"}, status_code=403)
+        peer = request.client.host if request.client else "unknown"
+        if self.store.rate_limit("website:" + peer + ":" + action, 20, 600):
+            return JSONResponse({"error": "操作过于频繁，请稍后重试。"}, status_code=429)
+        guard = self.store.get("browser-csrf", browser_key)
+        if not guard or not secrets.compare_digest(request.headers.get("x-mcp-csrf", "").encode(), guard["csrf"].encode()):
+            return JSONResponse({"error": "授权请求校验失败，请重新打开页面。"}, status_code=403)
+        return None
+
     async def _account(self, request, action, body, cookie, browser_key):
-        """Account-scope console actions: list, revoke, delete, ticketless login."""
+        """Account-scope console actions and ticketless login."""
         if (request.method == "GET") != (action == "authorizations"):
             return JSONResponse({"error": "Method not allowed"}, status_code=405)
-        if request.method == "POST":
-            if request.headers.get("origin") != self.settings.web_origin:
-                return JSONResponse({"error": "授权请求校验失败，请重新打开页面。"}, status_code=403)
-            peer = request.client.host if request.client else "unknown"
-            if self.store.rate_limit("website:" + peer + ":" + action, 20, 600):
-                return JSONResponse({"error": "操作过于频繁，请稍后重试。"}, status_code=429)
-            with self.store.transaction() as db:
-                guard = self._browser_csrf(db, browser_key, create=False)
-            if not guard or not secrets.compare_digest(request.headers.get("x-mcp-csrf", ""), guard["csrf"]):
-                return JSONResponse({"error": "授权请求校验失败，请重新打开页面。"}, status_code=403)
+        if request.method == "POST" and (rejection := self.validate_console_post(request, action, browser_key)):
+            return rejection
         if action == "authorizations":
             with self.store.transaction() as db:
                 guard = self._browser_csrf(db, browser_key)
             session = self.store.get("browser", browser_key)
             response = JSONResponse({
-                "user": {"name": session["name"]} if session else None, "csrf": guard["csrf"],
-                "authorizations": self.provider.list_authorizations(session["subject"]) if session else []})
+                "user": {"name": session["name"], "subject": session["subject"]} if session else None,
+                "csrf": guard["csrf"], "supports_reset": True,
+                "supports_device_authorization": self.device_authorization,
+                "authorizations": self.provider.list_authorizations(session["subject"]) if session else []},
+                headers={"Cache-Control": "no-store"})
             response.set_cookie(COOKIE, cookie, httponly=True,
                                 secure=self.settings.web_origin.startswith("https:"),
                                 samesite="lax", path="/platform/oauth", max_age=86400)
             return response
         if action in self.LOGIN_ACTIONS:
-            return await self._login_action(action, body, browser_key, None)
+            id_cookie = request.cookies.get(ID_COOKIE) or secrets.token_urlsafe(32)
+            return await self._login_action(action, body, browser_key, None, id_cookie)
         session = self.store.get("browser", browser_key)
         if not session:
             raise AccountError("请先登录你的 Lynse 账号。")
@@ -666,11 +891,20 @@ class WebsiteBridge:
             record = self.store.read(db, "authorization", authorization_id)
             if not record or record["subject"] != session["subject"]:
                 raise AccountError("授权记录不存在。")
-            active = record["status"] == "valid" and record["grant_expires"] > time.time()
+            active = (record["status"] == "valid"
+                      and self.provider.active_grant(db, authorization_id, source=record.get("source", "mcp")) is not None)
             if action == "authorization-revoke":
                 if not active:
                     raise AccountError("该授权已失效，无需撤销。")
                 self.provider._revoke_grant(db, authorization_id)
+            elif action == "authorization-unbind":
+                if record["status"] != "revoked":
+                    self.provider._revoke_grant(db, authorization_id)
+            elif action == "authorization-reset":
+                if record["status"] == "revoked":
+                    raise AccountError("该授权已解绑，请从客户端重新连接。")
+                if record["status"] != "reset_required":
+                    self.provider._revoke_grant(db, authorization_id, status="reset_required")
             elif active:
                 raise AccountError("请先撤销授权，再删除该记录。")
             else:
@@ -684,12 +918,16 @@ class WebsiteBridge:
         now = time.time()
         with self.store.transaction() as db:
             for grant_id in self.store.read(db, "user-grants", fingerprint(session["subject"])) or []:
-                grant = self.store.read(db, "grant", grant_id)
-                if (grant and "review_generation" not in grant and grant["expires"] > now
+                for kind in ("grant", "web-grant"):
+                    grant = self.store.read(db, kind, grant_id)
+                    if grant:
+                        break
+                if (grant and "review_generation" not in grant
+                        and grant.get("source", "mcp") in ("mcp", "web") and grant["expires"] > now
                         and grant.get("upstream_token") != session["upstream_token"]):
                     grant["upstream_token"] = session["upstream_token"]
                     grant["upstream_expires"] = session["expires"]
-                    self.store.write(db, "grant", grant_id, grant, grant["expires"])
+                    self.store.write(db, kind, grant_id, grant, grant["expires"])
 
     def _save_session(self, key, session):
         session = session | {"expires": time.time() + session["lifetime"]}
@@ -781,7 +1019,8 @@ def create_app(settings: Settings, backend=None):
                                validate_token_resource=True,
                                required_scopes=[READ],
                                # WorkBuddy registers without a scope and then requests
-                               # lynse:read + lynse:write at authorization.
+                               # lynse:read + lynse:write at authorization. The default
+                               # must cover both, or that request fails invalid_scope.
                                client_registration_options=ClientRegistrationOptions(
                                    enabled=True, valid_scopes=[READ, WRITE],
                                    default_scopes=[READ, WRITE]),
@@ -799,7 +1038,9 @@ def create_app(settings: Settings, backend=None):
     server.custom_route("/health", methods=["GET"])(health)
     host = urlsplit(settings.resource).netloc
     allowed_origins = list(dict.fromkeys((
-        settings.web_origin, secure_origin(settings.resource), *settings.allowed_origins,
+        settings.web_origin, secure_origin(settings.resource),
+        *settings.allowed_origins, *settings.extra_allowed_origins,
+        "tauri://localhost", "http://tauri.localhost",
     )))
     app = server.streamable_http_app(
         streamable_http_path=urlsplit(settings.resource).path,
@@ -808,11 +1049,14 @@ def create_app(settings: Settings, backend=None):
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=[host, host + ":443", urlsplit(settings.web_origin).netloc, "127.0.0.1:*", "localhost:*"],
+            # The desktop webview origins are needed so the apps can call the
+            # /oauth/* SSO endpoints directly (fetch carries their Origin).
             allowed_origins=allowed_origins))
     app.routes[:] = [Route("/revoke", endpoint=cors_middleware(revocation_handler(provider), ["POST", "OPTIONS"]),
         methods=["POST", "OPTIONS"]) if getattr(route, "path", None) == "/revoke" else route for route in app.routes]
-    # RFC 9728 scopes_supported lists every scope the resource accepts; clients
-    # use it to register, so advertising only lynse:read makes write unusable.
+    # RFC 9728 scopes_supported lists every scope the resource accepts, not only the
+    # scopes required for access. Clients (including WorkBuddy) use it to register
+    # their OAuth client, so advertising only lynse:read makes lynse:write unusable.
     metadata_path = build_resource_metadata_url(settings.resource).path
     metadata_route = create_protected_resource_routes(
         resource_url=settings.resource, authorization_servers=[provider.issuer],
@@ -825,6 +1069,7 @@ def create_app(settings: Settings, backend=None):
         app.routes.append(Route(root_metadata_path, endpoint=metadata_route.endpoint, methods=["GET", "OPTIONS"]))
     app.add_middleware(OAuthSecurityMiddleware, provider=provider)
     app.state.oauth_provider = provider
+    app.state.website_bridge = bridge
     return app
 
 
