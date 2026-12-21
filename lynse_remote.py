@@ -58,6 +58,25 @@ def secure_origin(value: str) -> str:
     return f"{p.scheme}://{p.netloc}"
 
 
+def redirect_origin(value: str) -> str | None:
+    """Display-safe callback destination (no path, query, code, or credentials)."""
+    try:
+        p = urlsplit(value)
+    except ValueError:
+        return None
+    if p.scheme in {"http", "https"} and p.hostname:
+        try:
+            host = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
+            port = f":{p.port}" if p.port else ""
+        except ValueError:
+            return None
+        return f"{p.scheme}://{host}{port}"
+    if p.scheme and re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", p.scheme) \
+            and p.scheme.lower() not in {"javascript", "data", "vbscript", "file", "blob"}:
+        return f"{p.scheme}://"
+    return None
+
+
 @dataclass(frozen=True)
 class Settings:
     resource: str
@@ -630,7 +649,8 @@ class WebsiteBridge:
                                          "csrf": pending["csrf"], "user": {"name": session["name"]} if session else None,
                                          "wechat_enabled": bool(self.settings.wechat_callback),
                                          "web_account": web_account,
-                                         "source": pending.get("source", "mcp")})
+                                         "source": pending.get("source", "mcp"),
+                                         "redirect_origin": redirect_origin(str(pending["params"].get("redirect_uri", "")))})
                 response.set_cookie(COOKIE, cookie, httponly=True, secure=self.settings.web_origin.startswith("https:"),
                                     samesite="lax", path="/platform/oauth", max_age=86400)
                 return response
